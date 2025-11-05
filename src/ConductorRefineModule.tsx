@@ -1,0 +1,915 @@
+// File: src/ConductorRefineModule.tsx
+// Drop-in modulo per un'app Refine + Ant Design compatibile con Q01.
+// Contiene: dataProvider (mapping Conductor/Q01) + pagina Executions (Workflows/Tasks)
+// NOTE: proxy dev -> vedi vite.config.ts ("/conductor" -> http://localhost:8080)
+
+import { Refine } from "@refinedev/core";
+import type { IResourceItem, DataProvider, HttpError } from "@refinedev/core";
+import { useTable, useSelect } from "@refinedev/antd";
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+import { ThemedLayoutV2, notificationProvider } from "@refinedev/antd";
+import { BrowserRouter, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
+import ReactFlow, {
+  MiniMap,
+  Controls,
+  Background,
+  addEdge,
+  useEdgesState,
+  useNodesState,
+} from "reactflow";
+
+import "reactflow/dist/style.css";
+
+import {
+  Typography, Form, Select, Input, DatePicker,
+  InputNumber, Button, Tabs, Table, Tag, Space, Card, Row, Col, message
+} from "antd";
+
+import type { ColumnsType } from "antd/es/table";
+
+import { api } from "./lib/api";
+import dayjs from "dayjs";
+import WorkFlowDefinitionEditor from "./pages/WorkFlowDefinitionEditor";
+
+import TaskDefinitionList from "./pages/TaskDefinitionList";
+import TaskDefinitionEditor from "./pages/TaskDefinitionEditor";
+import TaskDefinitionDiff from "./pages/TaskDefinitionDiff";
+
+import EventHandlerList from "./pages/EventHandlerList";
+import EventHandlerEditor from "./pages/EventHandlerEditor";
+import EventHandlerDiff from "./pages/EventHandlerDiff";
+
+
+// ------------------------------
+// ------------------------------
+// Tipi
+
+export type ExecutionStatus =
+  | "RUNNING"
+  | "COMPLETED"
+  | "FAILED"
+  | "TIMED_OUT"
+  | "TERMINATED"
+  | "PAUSED";
+
+export interface WorkflowExecutionRow {
+  id: string;
+  workflowId: string;
+  workflowType: string;
+  startTime: string; 
+  endTime?: string; 
+  status: ExecutionStatus;
+}
+
+export interface TaskExecutionRow {
+  id: string;
+  taskId: string;
+  taskType: string;
+  workflowType?: string;
+  updateTime: string; 
+  status: string;
+}
+
+export interface WorkflowDefRow {
+  id: string;
+  name: string;
+  description?: string;
+  latestVersion: number;
+  ownerEmail?: string;
+  createTime?: string;  
+  tasks: number;        // numero di task nel workflow
+}
+
+export interface QueueRow {
+  id: string;
+  queueName: string;
+  size: number;
+  unacked: number;
+  inProgress?: number;
+  totalPolled?: number;
+  lastPollTime?: number | string; 
+}
+
+
+type AnyFilter = { field?: string; operator?: string; value?: any };
+
+/** Restituisce l'array di filtri typesafe */
+const asFilters = (filters: unknown): AnyFilter[] =>
+  Array.isArray(filters) ? (filters as AnyFilter[]) : [];
+
+/** Prende il value di un filtro per campo */
+const pickFilter = (filters: unknown, field: string) =>
+  asFilters(filters).find((f) => f.field === field)?.value;
+
+
+// ------------------------------
+// dataProvider (mapping Refine -> Conductor/Q01)
+// ------------------------------
+export const q01OrchProvider: DataProvider = {
+  // getList per tre "risorse logiche": executions, task-executions, metadata-workflows
+  async getList({ resource, pagination, sorters, filters, meta }) {
+    const start = ((pagination?.current || 1) - 1) * (pagination?.pageSize || 15);
+    const size = pagination?.pageSize || 15;
+
+    // sort
+    let sort: string | undefined;
+    if (sorters && sorters[0]) {
+      const s = sorters[0];
+      sort = `${s.field}:${s.order === "asc" ? "ASC" : "DESC"}`;
+    }
+
+    // helper per date string 
+    const toMs = (v?: any) => (v ? Date.parse(v) : undefined);
+
+    if (resource === "metadata-workflows") {
+      const { data } = await api.get("/metadata/workflow");
+      const names: string[] = Array.isArray(data)
+        ? [...new Set(data.map((w: any) => w?.name).filter(Boolean))]
+        : [];
+      // eventuale filtro testo
+      const q = pickFilter(filters, "q") as string | undefined;
+      const filtered = q ? names.filter((n) => n.toLowerCase().includes(q.toLowerCase())) : names;
+      return { data: filtered.map((n) => ({ id: n, name: n })), total: filtered.length } as any;
+    }
+
+    if (resource === "executions") {
+      // mappa filters -> query Conductor
+      const name      = pickFilter(filters, "name") as string | undefined;
+      const id        = pickFilter(filters, "workflowId") as string | undefined;
+      const status    = pickFilter(filters, "status") as ExecutionStatus | undefined;
+      const startFrom = pickFilter(filters, "startFrom") as string | undefined;
+      const startTo   = pickFilter(filters, "startTo") as string | undefined;
+      const lucene    = pickFilter(filters, "lucene") as string | undefined;
+      const correlationId = pickFilter(filters, "correlationId") as string | undefined;
+
+
+
+      const clauses: string[] = [];
+      if (name) clauses.push(`workflowType = "${name}"`);
+      if (status) clauses.push(`status = "${status}"`);
+      if (id) clauses.push(`workflowId = "${id}"`);
+      if (startFrom) clauses.push(`startTime > ${toMs(startFrom)}`);
+      if (startTo) clauses.push(`startTime < ${toMs(startTo)}`);
+      if (correlationId) clauses.push(`correlationId = "${correlationId}"`);
+
+
+      const body: any = { start, size, freeText: lucene || "", query: clauses.join(" AND ") || undefined };
+      if (sort) body.sort = sort;
+
+      const params: any = { start, size, freeText: lucene || "" };
+        if (clauses.length) params.query = clauses.join(" AND ");
+        if (sort) params.sort = sort;
+        const { data } = await api.get("/tasks/search", { params });
+      
+      const results = (data?.results || []) as any[];
+      const total = Number(data?.totalHits ?? results.length);
+
+      const mapped: WorkflowExecutionRow[] = results.map((r: any, i: number) => ({
+        id: `${start + i}-${r.workflowId}`,
+        workflowId: r.workflowId,
+        workflowType: r.workflowType,
+        startTime: new Date(r.startTime).toISOString(),
+        endTime: r.endTime ? new Date(r.endTime).toISOString() : undefined,
+        status: r.status,
+      }));
+
+      return { data: mapped, total } as any;
+    }
+
+    if (resource === "task-executions") {
+      const taskName   = pickFilter(filters, "taskName") as string | undefined;
+      const taskId     = pickFilter(filters, "taskId") as string | undefined;
+      const tStatus    = pickFilter(filters, "status") as string | undefined;
+      const taskType   = pickFilter(filters, "taskType") as string | undefined;
+      const updateFrom = pickFilter(filters, "updateFrom") as string | undefined;
+      const updateTo   = pickFilter(filters, "updateTo") as string | undefined;
+      const lucene     = pickFilter(filters, "lucene") as string | undefined;
+
+
+      const clauses: string[] = [];
+      if (taskName) clauses.push(`taskType = "${taskName}"`);
+      if (taskId) clauses.push(`taskId = "${taskId}"`);
+      if (status) clauses.push(`status = "${status}"`);
+      if (taskType) clauses.push(`taskDefName = "${taskType}"`);
+      if (updateFrom) clauses.push(`updateTime > ${toMs(updateFrom)}`);
+      if (updateTo) clauses.push(`updateTime < ${toMs(updateTo)}`);
+
+      const body: any = { start, size, freeText: lucene || "", query: clauses.join(" AND ") || undefined };
+      if (sort) body.sort = sort;
+
+      const { data } = await api.post("/tasks/search", body);
+      const results = (data?.results || []) as any[];
+      const total = Number(data?.totalHits ?? results.length);
+
+      const mapped: TaskExecutionRow[] = results.map((r: any, i: number) => ({
+        id: `${start + i}-${r.taskId}`,
+        taskId: r.taskId,
+        taskType: r.taskType,
+        workflowType: r.workflowType,
+        updateTime: new Date(r.updateTime).toISOString(),
+        status: r.status,
+      }));
+
+      return { data: mapped, total } as any;
+    }
+
+    if (resource === "workflow-definitions") {
+      // Restituisce tutte le versioni: le raggruppiamo per name e calcoliamo "latestVersion"
+      const { data } = await api.get("/metadata/workflow");
+      const defs: any[] = Array.isArray(data) ? data : [];
+    
+      const byName = new Map<string, any[]>();
+      for (const d of defs) {
+        const n = d?.name ?? "unknown";
+        if (!byName.has(n)) byName.set(n, []);
+        byName.get(n)!.push(d);
+      }
+    
+      // filtro testuale opzionale: q
+      const q = (pickFilter(filters, "q") as string | undefined)?.toLowerCase();
+    
+      let rows: WorkflowDefRow[] = [...byName.entries()]
+        .map(([name, versions]) => {
+          const latest = versions.reduce(
+            (a, b) => ((a?.version ?? 0) > (b?.version ?? 0) ? a : b),
+            versions[0],
+          );
+          return {
+            id: name,
+            name,
+            description: latest?.description ?? "",
+            latestVersion: latest?.version ?? latest?.latestVersion ?? 1,
+            ownerEmail: latest?.ownerEmail ?? latest?.ownerApp ?? "",
+            createTime: latest?.createTime, // alcuni build usano epoch, altri ISO
+            tasks: Array.isArray(latest?.tasks) ? latest.tasks.length : 0,
+          } as WorkflowDefRow;
+        });
+    
+      if (q) rows = rows.filter(r => r.name.toLowerCase().includes(q));
+    
+      // sorting (primo sorter di Refine se presente)
+      if (sorters && sorters[0]) {
+        const s = sorters[0];
+        rows.sort((a: any, b: any) => {
+          const A = a[s.field as keyof WorkflowDefRow];
+          const B = b[s.field as keyof WorkflowDefRow];
+          if (A == null && B == null) return 0;
+          if (A == null) return 1;
+          if (B == null) return -1;
+          return String(A).localeCompare(String(B), undefined, { numeric: true });
+        });
+        if (sorters[0].order === "desc") rows.reverse();
+      }
+    
+      // paginazione client-side (l’endpoint non la supporta)
+      const current = pagination?.current ?? 1;
+      const pageSize = pagination?.pageSize ?? 15;
+      const start = (current - 1) * pageSize;
+      const page = rows.slice(start, start + pageSize);
+    
+      return { data: page, total: rows.length } as any;
+    }
+    
+    if (resource === "task-queues") {
+      let rows: QueueRow[] = [];
+    
+      try {
+        const { data } = await api.get("/queue/all/verbose");
+        const raw: any[] = Array.isArray(data) ? data : Object.values(data || {});
+        rows = raw.map((q: any, idx: number) => ({
+          id: q.queueName ?? String(idx),
+          queueName: q.queueName ?? q.name ?? `queue-${idx}`,
+          size: Number(q.size ?? q.count ?? 0),
+          unacked: Number(q.unacked ?? 0),
+          inProgress: Number(q.inProgress ?? 0),
+          totalPolled: Number(q.totalPolled ?? q.polled ?? 0),
+          lastPollTime: q.lastPollTime,
+        }));
+      } catch (e: any) {
+        if (e?.response?.status === 404) {
+          // Versioni senza /verbose → prova /queue/all e mostra le code con size 0
+          const { data: names } = await api.get("/queue/all");
+          const list: string[] = Array.isArray(names) ? names : Object.values(names || {});
+          rows = list.map((name, i) => ({
+            id: name || `queue-${i}`,
+            queueName: name || `queue-${i}`,
+            size: 0,
+            unacked: 0,
+          }));
+        } else {
+          throw e;
+        }
+      }
+    
+      // filtri/ordinamento/paginazione come già fatto...
+      const qStr = (pickFilter(filters, "q") as string | undefined)?.toLowerCase();
+      if (qStr) rows = rows.filter(r => r.queueName.toLowerCase().includes(qStr));
+    
+      if (sorters && sorters[0]) {
+        const s = sorters[0];
+        rows.sort((a: any, b: any) => {
+          const A = a[s.field as keyof QueueRow];
+          const B = b[s.field as keyof QueueRow];
+          if (A == null && B == null) return 0;
+          if (A == null) return 1;
+          if (B == null) return -1;
+          if (typeof A === "number" && typeof B === "number") return A - B;
+          return String(A).localeCompare(String(B), undefined, { numeric: true });
+        });
+        if (s.order === "desc") rows.reverse();
+      }
+    
+      const current = pagination?.current ?? 1;
+      const pageSize = pagination?.pageSize ?? 15;
+      const start = (current - 1) * pageSize;
+      const page = rows.slice(start, start + pageSize);
+    
+      return { data: page, total: rows.length } as any;
+    }
+    
+    
+
+    // default non usato
+    return { data: [], total: 0 } as any;
+  },
+
+  // Le altre API Refine (nons serv)
+  getOne: async () => ({ data: {} as any }),
+  create: async () => ({ data: {} as any }),
+  update: async () => ({ data: {} as any }),
+  deleteOne: async () => ({ data: {} as any }),
+  getApiUrl: () => "/api",
+  
+    custom: async ({ url, method, filters, payload, query, headers }) => {
+      const { data } = await api.request({
+        url,
+        method,
+        data: payload,
+        params: query,
+        headers,
+      });
+  return { data } as any;
+},
+};
+
+// ------------------------------
+// UI Components
+// ------------------------------
+
+const StatusTag: React.FC<{ status: ExecutionStatus }> = ({ status }) => {
+  const color = status === "COMPLETED" ? "green" : status === "RUNNING" ? "blue" :
+    status === "FAILED" || status === "TERMINATED" || status === "TIMED_OUT" ? "red" : "default";
+  return <Tag color={color}>{status}</Tag>;
+};
+
+const WorkflowsTab: React.FC = () => {
+  const { tableProps, setFilters, setSorter } = useTable<WorkflowExecutionRow, HttpError>({
+    resource: "executions",
+    initialSorter: [{ field: "startTime", order: "desc" }],
+    syncWithLocation: true,
+  });
+
+  const { selectProps: workflowNameSelectProps } = useSelect<{ id: string; name: string }>({
+    resource: "metadata-workflows",      // il provider getList che hai già
+    optionLabel: "name",
+    optionValue: "name",
+    onSearch: (value) => [
+      { field: "q", operator: "contains", value },      // passa il filtro al provider
+    ],
+    debounce: 300,
+  });
+  
+
+  const [form] = Form.useForm();
+
+  const applySearch = () => {
+    const v = form.getFieldsValue();
+    setFilters([
+      { field: "name", operator: "eq", value: v.name },
+      { field: "workflowId", operator: "contains", value: v.workflowId },
+      { field: "status", operator: "eq", value: v.status },
+      { field: "startFrom", operator: "gte", value: v.startFrom?.toISOString?.() },
+      { field: "startTo", operator: "lte", value: v.startTo?.toISOString?.() },
+      { field: "lucene", operator: "contains", value: v.lucene },
+    ], "replace");
+  };
+
+  const columns: ColumnsType<WorkflowExecutionRow> = useMemo(() => ([
+    { title: "startTime", dataIndex: "startTime", sorter: true, render: (v: string) => dayjs(v).format("YYYY-MM-DD HH:mm:ss"), width: 220 },
+    { title: "workflowId", dataIndex: "workflowId", ellipsis: true },
+    { title: "workflowType", dataIndex: "workflowType", width: 220 },
+    { title: "endTime", dataIndex: "endTime", sorter: true, render: (v?: string) => v ? dayjs(v).format("YYYY-MM-DD HH:mm:ss") : "-", width: 220 },
+    { title: "status", dataIndex: "status", width: 140, render: (s: ExecutionStatus) => <StatusTag status={s} /> },
+  ]), []);
+
+  return (
+    <>
+      <Card style={{ marginBottom: 16 }}>
+        <Form form={form} layout="vertical">
+          <Row gutter={[16, 8]}>
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Workflow Name" name="name">
+                <Select {...workflowNameSelectProps} allowClear placeholder="Select workflow" />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Workflow ID" name="workflowId"><Input allowClear /></Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Status" name="status">
+                <Select
+                  allowClear
+                  options={["RUNNING","COMPLETED","FAILED","TIMED_OUT","TERMINATED","PAUSED"]
+                    .map(s=>({label:s,value:s}))}
+                />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={12} lg={6} />
+  
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Start Time - From" name="startFrom">
+                <DatePicker showTime style={{ width: "100%" }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Start Time - To" name="startTo">
+                <DatePicker showTime style={{ width: "100%" }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Lookback (days)" name="lookbackDays">
+                <InputNumber min={0} style={{ width: "100%" }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Lucene-syntax Query" name="lucene">
+                <Input allowClear />
+              </Form.Item>
+            </Col>
+  
+            <Col span={24}>
+              <Space>
+                <Button type="primary" onClick={applySearch}>Search</Button>
+                <Button onClick={() => { form.resetFields(); applySearch(); }}>Reset</Button>
+              </Space>
+            </Col>
+          </Row>
+        </Form>
+      </Card>
+  
+      <Card>
+        <Table {...tableProps} columns={columns} rowKey={(r) => r.id} bordered size="middle" />
+      </Card>
+    </>
+  );
+  
+};
+
+const TasksTab: React.FC = () => {
+  const { tableProps, setFilters } = useTable<TaskExecutionRow, HttpError>({
+    resource: "task-executions",
+    initialSorter: [{ field: "updateTime", order: "desc" }],
+    syncWithLocation: true,
+  });
+  const [form] = Form.useForm();
+
+  const applySearch = () => {
+    const v = form.getFieldsValue();
+    setFilters([
+      { field: "taskName", operator: "eq", value: v.taskName },
+      { field: "taskId", operator: "contains", value: v.taskId },
+      { field: "status", operator: "eq", value: v.status },
+      { field: "taskType", operator: "eq", value: v.taskType },
+      { field: "updateFrom", operator: "gte", value: v.updateFrom?.toISOString?.() },
+      { field: "updateTo", operator: "lte", value: v.updateTo?.toISOString?.() },
+      { field: "lucene", operator: "contains", value: v.lucene },
+    ], "replace");
+  };
+
+  const columns: ColumnsType<TaskExecutionRow> = useMemo(() => ([
+    { title: "updateTime", dataIndex: "updateTime", render: (v: string) => dayjs(v).format("YYYY-MM-DD HH:mm:ss"), width: 220 },
+    { title: "taskId", dataIndex: "taskId", ellipsis: true },
+    { title: "taskType", dataIndex: "taskType", width: 220 },
+    { title: "workflowType", dataIndex: "workflowType", width: 220 },
+    { title: "status", dataIndex: "status", width: 140, render: (s: string) => <Tag>{s}</Tag> },
+  ]), []);
+
+  return (
+    <>
+      <Card style={{ marginBottom: 16 }}>
+        <Form form={form} layout="vertical">
+          <Row gutter={[16, 8]}>
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Task Name" name="taskName"><Input allowClear /></Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Task ID" name="taskId"><Input allowClear /></Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Task Status" name="status"><Select allowClear /></Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Task Type" name="taskType"><Select allowClear /></Form.Item>
+            </Col>
+  
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Update Time - From" name="updateFrom">
+                <DatePicker showTime style={{ width: "100%" }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Update Time - To" name="updateTo">
+                <DatePicker showTime style={{ width: "100%" }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Lookback (days)" name="lookbackDays">
+                <InputNumber min={0} style={{ width: "100%" }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={12} lg={6}>
+              <Form.Item label="Lucene-syntax Query" name="lucene">
+                <Input allowClear />
+              </Form.Item>
+            </Col>
+  
+            <Col span={24}>
+              <Space>
+                <Button type="primary" onClick={applySearch}>Search</Button>
+                <Button onClick={() => { form.resetFields(); applySearch(); }}>Reset</Button>
+              </Space>
+            </Col>
+          </Row>
+        </Form>
+      </Card>
+  
+      <Card>
+        <Table {...tableProps} columns={columns} rowKey={(r) => r.id} bordered size="middle" />
+      </Card>
+    </>
+  );
+  
+};
+
+const DefinitionsWorkflowsTab: React.FC = () => {
+  const { tableProps, setFilters } = useTable<WorkflowDefRow, HttpError>({
+    resource: "workflow-definitions",
+    initialSorter: [{ field: "createTime", order: "desc" }],
+    syncWithLocation: true,
+  });
+  const [form] = Form.useForm();
+  const navigate = useNavigate();
+
+  const applySearch = () => {
+    const v = form.getFieldsValue();
+    setFilters([{ field: "q", operator: "contains", value: v.q }], "replace");
+  };
+
+  const columns: ColumnsType<WorkflowDefRow> = [
+    { title: "Name", dataIndex: "name", width: 260 },
+    { title: "Description", dataIndex: "description", ellipsis: true },
+    { title: "Latest Version", dataIndex: "latestVersion", width: 140, sorter: true },
+    { title: "Owner Email", dataIndex: "ownerEmail", width: 220, ellipsis: true },
+    {
+      title: "Created",
+      dataIndex: "createTime",
+      width: 200,
+      sorter: true,
+      render: (v?: string | number) =>
+        v ? dayjs(typeof v === "number" ? v : v).format("YYYY-MM-DD HH:mm:ss") : "-",
+    },
+    { title: "Tasks", dataIndex: "tasks", width: 100 },
+  ];
+
+  return (
+    <>
+      <Card
+        title="Workflow Definitions"
+        extra={
+          <Button
+            type="primary"
+            onClick={() => navigate("/definitions/new")}
+          >
+            + New Workflow Definition
+          </Button>
+        }
+        style={{ marginBottom: 16 }}
+      >
+        <Form form={form} layout="vertical" onFinish={applySearch}>
+          <Row gutter={[16, 8]}>
+            <Col xs={24} sm={12} md={8} lg={6}>
+              <Form.Item label="Search by name" name="q">
+                <Input allowClear placeholder="Type a workflow name..." />
+              </Form.Item>
+            </Col>
+            <Col span={24}>
+              <Space>
+                <Button type="primary" onClick={applySearch}>Search</Button>
+                <Button onClick={() => { form.resetFields(); applySearch(); }}>Reset</Button>
+              </Space>
+            </Col>
+          </Row>
+        </Form>
+      </Card>
+
+      <Card>
+        <Table {...tableProps} columns={columns} rowKey={(r) => r.id} bordered size="middle" />
+      </Card>
+    </>
+  );
+};
+
+
+
+const ExecutionsPage: React.FC = () => (
+  <Tabs
+    defaultActiveKey="workflows"
+    items={[
+      { key: "workflows", label: "Workflows", children: <WorkflowsTab /> },
+      { key: "tasks", label: "Tasks", children: <TasksTab /> },
+    ]}
+  />
+);
+
+const DefinitionsPage: React.FC = () => (
+  <Tabs
+    defaultActiveKey="workflows"
+    items={[
+      { key: "workflows", label: "Workflows", children: <DefinitionsWorkflowsTab /> },
+      { key: "tasks", label: "Tasks", children: <TaskDefinitionList /> },
+      { key: "event-handlers", label: "Event Handlers", children: <EventHandlerList /> },
+    ]}
+  />
+);
+
+const TaskQueuesPage: React.FC = () => {
+  const { tableProps, setFilters, tableQueryResult } = useTable<QueueRow, HttpError>({
+    resource: "task-queues",
+    initialSorter: [{ field: "size", order: "desc" }],
+    syncWithLocation: true,
+  });
+
+  const [form] = Form.useForm();
+  const applySearch = () => {
+    const v = form.getFieldsValue();
+    setFilters([{ field: "q", operator: "contains", value: v.q }], "replace");
+  };
+
+  const refresh = () => tableQueryResult?.refetch?.();
+
+  const columns: ColumnsType<QueueRow> = [
+    { title: "queueName", dataIndex: "queueName", width: 300 },
+    { title: "size", dataIndex: "size", width: 120, sorter: true },
+    { title: "unacked", dataIndex: "unacked", width: 120, sorter: true },
+    { title: "inProgress", dataIndex: "inProgress", width: 140, sorter: true,
+      render: (v) => v ?? "-" },
+    { title: "totalPolled", dataIndex: "totalPolled", width: 140, sorter: true,
+      render: (v) => v ?? "-" },
+    { title: "lastPollTime", dataIndex: "lastPollTime", width: 200, sorter: true,
+      render: (v?: number | string) =>
+        v ? dayjs(typeof v === "number" ? v : v).format("YYYY-MM-DD HH:mm:ss") : "-" },
+  ];
+
+  return (
+    <>
+      <Card style={{ marginBottom: 16 }}>
+        <Form form={form} layout="vertical" onFinish={applySearch}>
+          <Row gutter={[16, 8]}>
+            <Col xs={24} sm={12} md={8} lg={6}>
+              <Form.Item label="Search by queue name" name="q">
+                <Input allowClear placeholder="SIMPLE, HTTP, ..."/>
+              </Form.Item>
+            </Col>
+            <Col span={24}>
+              <Space>
+                <Button type="primary" onClick={applySearch}>Search</Button>
+                <Button onClick={() => { form.resetFields(); applySearch(); }}>Reset</Button>
+                <Button onClick={refresh}>Refresh</Button>
+              </Space>
+            </Col>
+          </Row>
+        </Form>
+      </Card>
+
+      <Card>
+        <Table
+          {...tableProps}
+          columns={columns}
+          rowKey={(r) => r.id}
+          bordered
+          size="middle"
+        />
+      </Card>
+    </>
+  );
+};
+
+const WorkbenchPage: React.FC = () => {
+  const { selectProps: workflowSelectProps } = useSelect<{ id: string; name: string }>({
+    resource: "metadata-workflows",
+    optionLabel: "name",
+    optionValue: "name",
+    debounce: 300,
+  });
+
+  // tabella esecuzioni filtrata per name + correlationId
+  const { tableProps, setFilters, tableQueryResult } =
+    useTable<WorkflowExecutionRow, HttpError>({
+      resource: "executions",
+      initialSorter: [{ field: "startTime", order: "desc" }],
+      syncWithLocation: true,
+    });
+
+  const [form] = Form.useForm();
+
+  const newCorrelationId = () =>
+    Math.random().toString(36).slice(2) + "-" + Date.now().toString(36);
+
+  // default form
+  useMemo(() => {
+    form.setFieldsValue({
+      correlationId: newCorrelationId(),
+      input: "{\n  \n}",
+    });
+  }, [form]);
+
+  const refreshTable = () => tableQueryResult?.refetch?.();
+
+  const onStart = async () => {
+    try {
+      const v = await form.validateFields();
+
+      if (!v.name) {
+        message.warning("Select a workflow name");
+        return;
+      }
+
+      let body: any = {};
+      if (v.input && String(v.input).trim()) {
+        try {
+          body = JSON.parse(v.input);
+        } catch {
+          message.error("JSON non valido");
+          return;
+        }
+      }
+
+      const params: any = {};
+      if (v.version) params.version = v.version;
+      if (v.correlationId) params.correlationId = v.correlationId;
+
+      await api.post(`/workflow/${encodeURIComponent(v.name)}`, body, { params });
+      message.success("Workflow avviato");
+
+      // filtra la tabella sulle run appena create
+      setFilters([
+        { field: "name", operator: "eq", value: v.name },
+        { field: "correlationId", operator: "eq", value: v.correlationId },
+      ], "replace");
+
+      refreshTable();
+    } catch (e: any) {
+      message.error(e?.response?.data?.message || "Errore avvio workflow");
+    }
+  };
+
+  const columns: ColumnsType<WorkflowExecutionRow> = [
+    { title: "startTime", dataIndex: "startTime", width: 220,
+      render: (v: string) => dayjs(v).format("YYYY-MM-DD HH:mm:ss") },
+    { title: "workflowId", dataIndex: "workflowId", ellipsis: true },
+    { title: "workflowType", dataIndex: "workflowType", width: 220 },
+    { title: "endTime", dataIndex: "endTime", width: 220,
+      render: (v?: string) => v ? dayjs(v).format("YYYY-MM-DD HH:mm:ss") : "-" },
+    { title: "status", dataIndex: "status", width: 140,
+      render: (s: ExecutionStatus) => <StatusTag status={s} /> },
+  ];
+
+  return (
+    <>
+      <Card style={{ marginBottom: 16 }}>
+        <Form form={form} layout="vertical">
+          <Row gutter={[16, 8]}>
+            <Col xs={24} md={12} lg={8}>
+              <Form.Item label="Workflow Name" name="name" rules={[{ required: true }]}>
+                <Select {...workflowSelectProps} allowClear placeholder="Select workflow" />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={12} lg={4}>
+              <Form.Item label="Version" name="version">
+                <InputNumber style={{ width: "100%" }} min={1} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={24} lg={12}>
+              <Form.Item label="Correlation ID" name="correlationId">
+                <Input
+                  addonAfter={
+                    <Button type="link" onClick={() => form.setFieldValue("correlationId", newCorrelationId())}>
+                      Regenerate
+                    </Button>
+                  }
+                />
+              </Form.Item>
+            </Col>
+            <Col span={24}>
+              <Form.Item label="Input (JSON)" name="input">
+                <Input.TextArea rows={8} placeholder='{"key":"value"}' />
+              </Form.Item>
+            </Col>
+            <Col span={24}>
+              <Space>
+                <Button type="primary" onClick={onStart}>Start Workflow</Button>
+                <Button onClick={() => form.resetFields()}>Reset</Button>
+                <Button onClick={refreshTable}>Refresh Runs</Button>
+              </Space>
+            </Col>
+          </Row>
+        </Form>
+      </Card>
+
+      <Card>
+        <Table
+          {...tableProps}
+          columns={columns}
+          rowKey={(r) => r.id}
+          bordered
+          size="middle"
+        />
+      </Card>
+    </>
+  );
+};
+
+
+// ------------------------------
+// App Refine (header con titolo pagina) + titolo nel Sider
+// ------------------------------
+const HeaderBar: React.FC = () => {
+  const location = useLocation();
+  const path = location.pathname.replace(/^\/+/, "");
+  const titles: Record<string, string> = {
+    "": "Executions",
+    executions: "Executions",
+    definitions: "Definitions",
+    "task-queues": "Task Queues",
+    workbench: "Workbench",
+  };
+  const pageTitle = titles[path] ?? "Executions";
+  return (
+    <div style={{ background: "#fff", padding: 16 }}>
+      <Typography.Title level={2} style={{ margin: 0 }}>
+        {pageTitle}
+      </Typography.Title>
+    </div>
+  );
+};
+
+const SiderTitle: React.FC = () => (
+  <div style={{ padding: 8 }}>
+    <Typography.Title level={4} style={{ margin: 0 }}>EasyFlow</Typography.Title>
+  </div>
+);
+
+export default function ConductorRefineModule() {
+  const resources: IResourceItem[] = [
+    { name: "executions", list: ExecutionsPage, meta: { label: "Executions" } },
+    { name: "definitions",  list: DefinitionsPage,  meta: { label: "Definitions" } },
+    { name: "task-queues",  list: TaskQueuesPage,   meta: { label: "Task Queues" } },
+    { name: "workbench",   list: WorkbenchPage,   meta: { label: "Workbench" } },    
+    { name: "metadata-workflows" }, // risorsa tecnica per autocomplete
+  ];
+
+  return (
+    <BrowserRouter>
+      <Refine
+        dataProvider={q01OrchProvider}
+        notificationProvider={notificationProvider}
+        resources={resources}
+        options={{ syncWithLocation: true }}
+      >
+        <ThemedLayoutV2 Header={HeaderBar} Title={SiderTitle}>
+          <Routes>
+            <Route path="/" element={<ExecutionsPage />} />
+            <Route path="/executions" element={<ExecutionsPage />} />
+            <Route path="/definitions" element={<DefinitionsPage />} />
+            <Route path="/task-queues" element={<TaskQueuesPage />} />
+            <Route path="/workbench" element={<WorkbenchPage />} />
+            <Route path="/definitions/new" element={<WorkFlowDefinitionEditor />} />
+            <Route path="/definitions/edit/:name" element={<WorkFlowDefinitionEditor />} />
+            <Route path="/definitions/tasks" element={<TaskDefinitionList />} />
+            <Route path="/definitions/tasks/new" element={<TaskDefinitionEditor />} />
+            <Route path="/definitions/tasks/edit/:name" element={<TaskDefinitionEditor />} />
+            <Route path="/definitions/tasks/diff" element={<TaskDefinitionDiff />} />
+            <Route path="/definitions/events" element={<EventHandlerList />} />
+            <Route path="/definitions/events/new" element={<EventHandlerEditor />} />
+            <Route path="/definitions/events/edit/:name" element={<EventHandlerEditor />} />
+            <Route path="/definitions/events/review" element={<EventHandlerDiff />} />
+
+
+
+          </Routes>
+        </ThemedLayoutV2>
+      </Refine>
+    </BrowserRouter>
+  );
+}
