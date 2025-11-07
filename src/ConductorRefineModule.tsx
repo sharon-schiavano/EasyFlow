@@ -22,6 +22,8 @@ import { Refine } from "@refinedev/core";
 import type { IResourceItem, DataProvider, HttpError } from "@refinedev/core";
 import { useTable, useSelect } from "@refinedev/antd";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import routerBindings from "@refinedev/react-router-v6";
+
 
 import { ThemedLayoutV2, notificationProvider } from "@refinedev/antd";
 import { BrowserRouter, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
@@ -41,6 +43,7 @@ import {
 import type { ColumnsType } from "antd/es/table";
 import { api } from "./lib/api";
 import dayjs from "dayjs";
+import { useNavigation } from "@refinedev/core";
 
 /* import delle pagine operative
 - WorkflowDefinitionEditor: editor JSON + grafico ReactFlow.
@@ -56,6 +59,9 @@ import TaskDefinitionDiff from "./pages/TaskDefinitionDiff";   // schermata inte
 import EventHandlerList from "./pages/EventHandlerList";
 import EventHandlerEditor from "./pages/EventHandlerEditor";
 import EventHandlerDiff from "./pages/EventHandlerDiff";      // schermata intermedia in modalità review
+import WorkflowbenchPage from "./pages/WorkflowWorkbench";
+import ExecutionDetail from "./pages/ExecutionDetail";
+
 
 
 // ------------------------------
@@ -447,11 +453,14 @@ const StatusTag: React.FC<{ status: ExecutionStatus }> = ({ status }) => {
   return <Tag color={color}>{status}</Tag>;
 };
 
+
+
 //esecuzioni registrate
 const WorkflowsTab: React.FC = () => {
+  const { show } = useNavigation();
   //hook refine che collega la tabella ui al dataprovider - chiama getList, ordina per data e sincronizza filtri e paginazione
   const { tableProps, setFilters, setSorter } = useTable<WorkflowExecutionRow, HttpError>({
-    resource: "executions",   
+    resource: "executions",
     initialSorter: [{ field: "startTime", order: "desc" }],
     syncWithLocation: true,
   });
@@ -470,7 +479,7 @@ const WorkflowsTab: React.FC = () => {
 
 
   const [form] = Form.useForm();
-// converte i valori del form attraverso il provider in query lucene per /task/search
+  // converte i valori del form attraverso il provider in query lucene per /task/search
   const applySearch = () => {
     const v = form.getFieldsValue();
     setFilters([
@@ -485,7 +494,20 @@ const WorkflowsTab: React.FC = () => {
 
   const columns: ColumnsType<WorkflowExecutionRow> = useMemo(() => ([
     { title: "startTime", dataIndex: "startTime", sorter: true, render: (v: string) => dayjs(v).format("YYYY-MM-DD HH:mm:ss"), width: 220 },
-    { title: "workflowId", dataIndex: "workflowId", ellipsis: true },
+    {
+      title: "workflowId",
+      dataIndex: "workflowId",
+      ellipsis: true,
+      render: (id: string) => (
+        <Typography.Link
+          onClick={() => show("executions", id)}
+          style={{ wordBreak: "break-all", cursor: "pointer" }}
+        >
+          {id}
+        </Typography.Link>
+      ),
+    },
+
     { title: "workflowType", dataIndex: "workflowType", width: 220 },
     { title: "endTime", dataIndex: "endTime", sorter: true, render: (v?: string) => v ? dayjs(v).format("YYYY-MM-DD HH:mm:ss") : "-", width: 220 },
     { title: "status", dataIndex: "status", width: 140, render: (s: ExecutionStatus) => <StatusTag status={s} /> },
@@ -656,6 +678,7 @@ const TasksTab: React.FC = () => {
 // ogni record è una definizione di workflow
 
 const DefinitionsWorkflowsTab: React.FC = () => {
+  const navigate = useNavigate();
   // useTable -> dataProvider -> /metadata/workflow
   const { tableProps, setFilters } = useTable<WorkflowDefRow, HttpError>({
     resource: "workflow-definitions",
@@ -663,27 +686,39 @@ const DefinitionsWorkflowsTab: React.FC = () => {
     syncWithLocation: true,
   });
   const [form] = Form.useForm();
-  const navigate = useNavigate();   
   const applySearch = () => {
     const v = form.getFieldsValue();
     setFilters([{ field: "q", operator: "contains", value: v.q }], "replace");
   };
 
-  const columns: ColumnsType<WorkflowDefRow> = [
-    { title: "Name", dataIndex: "name", width: 260 },
-    { title: "Description", dataIndex: "description", ellipsis: true },
-    { title: "Latest Version", dataIndex: "latestVersion", width: 140, sorter: true },
-    { title: "Owner Email", dataIndex: "ownerEmail", width: 220, ellipsis: true },
-    {
-      title: "Created",
-      dataIndex: "createTime",
-      width: 200,
-      sorter: true,
-      render: (v?: string | number) =>
-        v ? dayjs(typeof v === "number" ? v : v).format("YYYY-MM-DD HH:mm:ss") : "-",
-    },
-    { title: "Tasks", dataIndex: "tasks", width: 100 },
-  ];
+const columns: ColumnsType<WorkflowDefRow> = [
+  {
+    title: "Name",
+    dataIndex: "name",
+    width: 260,
+    render: (text: string, record: WorkflowDefRow) => (
+      <Typography.Link
+        onClick={() =>
+          navigate(`/definitions/show/${encodeURIComponent(record.name)}`)
+        }
+      >
+        {text}
+      </Typography.Link>
+    ),
+  },
+  { title: "Description", dataIndex: "description", ellipsis: true },
+  { title: "Latest Version", dataIndex: "latestVersion", width: 140, sorter: true },
+  { title: "Owner Email", dataIndex: "ownerEmail", width: 220, ellipsis: true },
+  {
+    title: "Created",
+    dataIndex: "createTime",
+    width: 200,
+    sorter: true,
+    render: (v?: string | number) =>
+      v ? new Date(Number(v)).toLocaleString() : "-",
+  },
+];
+
 
   return (
     <>
@@ -693,7 +728,7 @@ const DefinitionsWorkflowsTab: React.FC = () => {
           <Button
             type="primary"
             onClick={() => navigate("/definitions/new")}    //porta alla pagina /definitions/new che monta il componente workflowDefinitionEditor.tsx 
-                                                            // avvia la creazione di un nuovo workflow
+          // avvia la creazione di un nuovo workflow
           >
             + New Workflow Definition
           </Button>
@@ -826,208 +861,6 @@ const TaskQueuesPage: React.FC = () => {
   );
 };
 
-// parte operativa ò avvia manualmente un workflow su conductor da frontend EasyFlow
-// il componente WorkbenchPage consente di scegliere un worfkflow definito nel sistema, impostare versione e input JSON
-// avviarlo e vedere l'esecuzione in tabella
-
-const WorkbenchPage: React.FC = () => {
-  const { selectProps: workflowSelectProps } = useSelect<{ id: string; name: string }>({
-    resource: "metadata-workflows",
-    optionLabel: "name",
-    optionValue: "name",
-    debounce: 300,
-  });
-
-  const [form] = Form.useForm();
-  const [runHistory, setRunHistory] = useState<{ id: string; name: string; startTime: string; status?: string }[]>([]);
-  const [selectedRun, setSelectedRun] = useState<any | null>(null);
-  const [executionDetails, setExecutionDetails] = useState<any | null>(null);
-  const [loading, setLoading] = useState(false);
-
-  const newCorrelationId = () =>
-    Math.random().toString(36).slice(2) + "-" + Date.now().toString(36);
-
-  useEffect(() => {
-    form.setFieldsValue({
-      correlationId: newCorrelationId(),
-      input: "{\n  \n}",
-    });
-  }, [form]);
-
-  const onStart = async () => {
-    try {
-      const v = await form.validateFields();
-      if (!v.name) {
-        message.warning("Select a workflow name");
-        return;
-      }
-
-      let body: any = {};
-      if (v.input && String(v.input).trim()) {
-        try {
-          body = JSON.parse(v.input);
-        } catch {
-          message.error("JSON non valido");
-          return;
-        }
-      }
-
-      const params: any = {};
-      if (v.version) params.version = v.version;
-      if (v.correlationId) params.correlationId = v.correlationId;
-
-      setLoading(true);
-      const { data } = await api.post(`/workflow/${encodeURIComponent(v.name)}`, body, { params });
-      message.success("Workflow avviato");
-
-      const newRun = {
-        id: data?.workflowId || newCorrelationId(),
-        name: v.name,
-        startTime: new Date().toISOString(),
-        status: "RUNNING",
-      };
-      setRunHistory(prev => [newRun, ...prev]);
-      setSelectedRun(newRun);
-      form.setFieldValue("correlationId", newCorrelationId());
-    } catch (e: any) {
-      message.error(e?.response?.data?.message || "Errore avvio workflow");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-
-  // da sistemare: quando in workbench avvio start workflow, il workflow parte, i task nel worker vengono eseguiti
-  // ma la get dei dettagli fallisce con 404
-  // l'endpoint get non restituisce nulla se il workflow è ancora in esecuzione o se non è persistente nel db?
-  // se conductor gira in locale (8080) avviato con db=memory vuol dire che p in ram e non salva su database, quindi
-  //quando faccio la get ho 404 perchè la run non esiste più fuori dal processo in memoria/non si può intercettare via api?
-  const fetchExecution = async (workflowId: string, retry = 0) => {
-    try {
-      setLoading(true);
-      const { data } = await api.get(`/workflow/${workflowId}`);
-      setExecutionDetails(data);
-    } catch (err: any) {
-      if (retry < 3) {
-        // attende 2 secondi e riprova fino a 3 volte
-        setTimeout(() => fetchExecution(workflowId, retry + 1), 2000);
-      } else {
-        message.error("Impossibile recuperare dettagli esecuzione");
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
-  
-
-  useEffect(() => {
-    if (selectedRun?.id) fetchExecution(selectedRun.id);
-  }, [selectedRun]);
-
-  return (
-    <Row gutter={16}>
-      {/* SINISTRA: Run History */}
-      <Col xs={24} md={6}>
-        <Card title="Run History" style={{ height: "100%" }}>
-          <List
-            bordered
-            dataSource={runHistory}
-            locale={{ emptyText: "Nessuna esecuzione avviata" }}
-            renderItem={(item) => (
-              <List.Item
-                onClick={() => setSelectedRun(item)}
-                style={{
-                  cursor: "pointer",
-                  background: selectedRun?.id === item.id ? "#f0f5ff" : undefined,
-                }}
-              >
-                <Space direction="vertical" size={0}>
-                  <Typography.Text strong>{item.name}</Typography.Text>
-                  <Typography.Text type="secondary">
-                    {dayjs(item.startTime).format("HH:mm:ss")} — {item.status || "RUNNING"}
-                  </Typography.Text>
-                </Space>
-              </List.Item>
-            )}
-          />
-        </Card>
-      </Col>
-
-      {/* CENTRO: Form di avvio */}
-      <Col xs={24} md={12}>
-        <Card title="Workflow Workbench">
-          <Form form={form} layout="vertical">
-            <Row gutter={[16, 8]}>
-              <Col span={24} md={12}>
-                <Form.Item label="Workflow Name" name="name" rules={[{ required: true }]}>
-                  <Select {...workflowSelectProps} allowClear placeholder="Select workflow" />
-                </Form.Item>
-              </Col>
-              <Col span={24} md={12}>
-                <Form.Item label="Version" name="version">
-                  <InputNumber style={{ width: "100%" }} min={1} />
-                </Form.Item>
-              </Col>
-              <Col span={24}>
-                <Form.Item label="Correlation ID" name="correlationId">
-                  <Input
-                    addonAfter={
-                      <Button type="link" onClick={() => form.setFieldValue("correlationId", newCorrelationId())}>
-                        Regenerate
-                      </Button>
-                    }
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={24}>
-                <Form.Item label="Input (JSON)" name="input">
-                  <Input.TextArea rows={8} placeholder='{"key":"value"}' />
-                </Form.Item>
-              </Col>
-              <Col span={24}>
-                <Space>
-                  <Button type="primary" onClick={onStart} loading={loading}>Start Workflow</Button>
-                  <Button onClick={() => form.resetFields()}>Reset</Button>
-                </Space>
-              </Col>
-            </Row>
-          </Form>
-        </Card>
-      </Col>
-
-      {/* DESTRA: Execution Details */}
-      <Col xs={24} md={6}>
-        <Card title="Execution History" style={{ height: "100%", overflow: "auto" }}>
-          {selectedRun ? (
-            <>
-              <Typography.Paragraph>
-                <strong>ID:</strong> {selectedRun.id}
-              </Typography.Paragraph>
-              <Typography.Paragraph>
-                <strong>Status:</strong>{" "}
-                <Tag color={selectedRun.status === "COMPLETED" ? "green" : "blue"}>
-                  {selectedRun.status || "RUNNING"}
-                </Tag>
-              </Typography.Paragraph>
-              {executionDetails ? (
-                <pre style={{ fontSize: 12, background: "#fafafa", padding: 8, borderRadius: 4 }}>
-                  {JSON.stringify(executionDetails, null, 2)}
-                </pre>
-              ) : (
-                <Typography.Text type="secondary">Seleziona una run per i dettagli</Typography.Text>
-              )}
-            </>
-          ) : (
-            <Typography.Text type="secondary">Nessuna run selezionata</Typography.Text>
-          )}
-        </Card>
-      </Col>
-    </Row>
-  );
-};
-
-
-
 // ------------------------------
 // App Refine (header con titolo pagina) + titolo nel Sider
 // ------------------------------
@@ -1059,10 +892,10 @@ const SiderTitle: React.FC = () => (
 
 export default function ConductorRefineModule() {
   const resources: IResourceItem[] = [
-    { name: "executions", list: ExecutionsPage, meta: { label: "Executions" } },
+    { name: "executions", list: ExecutionsPage, show: ExecutionDetail, meta: { label: "Executions" } }, 
     { name: "definitions", list: DefinitionsPage, meta: { label: "Definitions" } },
     { name: "task-queues", list: TaskQueuesPage, meta: { label: "Task Queues" } },
-    { name: "workbench", list: WorkbenchPage, meta: { label: "Workbench" } },
+    { name: "workbench", list: WorkflowbenchPage, meta: { label: "Workflowbench" } },
     { name: "metadata-workflows" }, // risorsa tecnica per autocomplete
   ];
 
@@ -1072,6 +905,7 @@ export default function ConductorRefineModule() {
         dataProvider={q01OrchProvider}
         notificationProvider={notificationProvider}
         resources={resources}
+        routerProvider={routerBindings}
         options={{ syncWithLocation: true }}
       >
         <ThemedLayoutV2 Header={HeaderBar} Title={SiderTitle}>
@@ -1080,7 +914,7 @@ export default function ConductorRefineModule() {
             <Route path="/executions" element={<ExecutionsPage />} />
             <Route path="/definitions" element={<DefinitionsPage />} />
             <Route path="/task-queues" element={<TaskQueuesPage />} />
-            <Route path="/workbench" element={<WorkbenchPage />} />
+            <Route path="/workbench" element={<WorkflowbenchPage />} />
             <Route path="/definitions/new" element={<WorkFlowDefinitionEditor />} />
             <Route path="/definitions/edit/:name" element={<WorkFlowDefinitionEditor />} />
             <Route path="/definitions/tasks" element={<TaskDefinitionList />} />
@@ -1091,6 +925,10 @@ export default function ConductorRefineModule() {
             <Route path="/definitions/events/new" element={<EventHandlerEditor />} />
             <Route path="/definitions/events/edit/:name" element={<EventHandlerEditor />} />
             <Route path="/definitions/events/review" element={<EventHandlerDiff />} />
+            <Route path="/executions/:workflowId" element={<ExecutionDetail />} />
+            <Route path="/executions/show/:workflowId" element={<ExecutionDetail />} />
+            <Route path="/definitions/show/:name" element={<WorkFlowDefinitionEditor />} />
+
 
 
 

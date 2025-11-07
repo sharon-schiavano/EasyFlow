@@ -147,6 +147,22 @@ export default function WorkflowDefinitionEditor() {
     const navigate = useNavigate();
     const { name } = useParams();
     const isEdit = !!name;
+    useEffect(() => {
+        if (!name) return;
+      
+        const loadWorkflow = async () => {
+          try {
+            const { data } = await api.get(`/metadata/workflow/${encodeURIComponent(name)}`);
+            setJsonText(JSON.stringify(data, null, 2));
+            message.success("Workflow loaded");
+          } catch (err: any) {
+            message.error("Errore nel caricamento del workflow");
+          }
+        };
+      
+        loadWorkflow();
+      }, [name]);
+      
 
     const [nodes, setNodes, onNodesChange] = useNodesState([]);
     const [edges, setEdges, onEdgesChange] = useEdgesState([]);
@@ -270,7 +286,7 @@ export default function WorkflowDefinitionEditor() {
                 position: { x: 200, y: i * 150 },
                 data: {
                     label: task.name,
-                    taskType: task.type || "SIMPLE", // 👈 così manteniamo il tipo anche nei nodi
+                    taskType: task.type || "SIMPLE", // così manteniamo il tipo anche nei nodi
                 },
                 type: "taskNode",
             }));
@@ -303,7 +319,7 @@ export default function WorkflowDefinitionEditor() {
         } catch (err) {
             console.warn("JSON non valido, impossibile generare nodi");
         }
-    }, [jsonText, editMode]); // 👈 aggiungi anche editMode tra le dipendenze
+    }, [jsonText, editMode]); // aggiungi anche editMode tra le dipendenze
 
 
     useEffect(() => {
@@ -342,7 +358,7 @@ export default function WorkflowDefinitionEditor() {
         // Aggiorna il JSON in modo sicuro
         setJsonText(JSON.stringify(wf, null, 2));
 
-        // 🔄 Rilascia il flag dopo breve timeout per evitare rimbalzi con JSON→graph
+        // Rilascia il flag dopo breve timeout per evitare rimbalzi con JSON→graph
         const timeout = setTimeout(() => setIsSyncing(false), 200);
 
         // Cleanup
@@ -381,7 +397,7 @@ export default function WorkflowDefinitionEditor() {
                     type: "smoothstep",
                     animated: true,
                     markerEnd: { type: MarkerType.ArrowClosed },
-                    updatable: true, // ✅ consente lo spostamento della freccia
+                    updatable: true, // consente lo spostamento della freccia
                 }
                 : {
                     id: `e-start-${uniqueId}`,
@@ -390,7 +406,7 @@ export default function WorkflowDefinitionEditor() {
                     type: "smoothstep",
                     animated: true,
                     markerEnd: { type: MarkerType.ArrowClosed },
-                    updatable: true, // ✅ anche qui
+                    updatable: true, // anche qui
                 };
 
             setEdges((eds) => [...eds, newEdge]);

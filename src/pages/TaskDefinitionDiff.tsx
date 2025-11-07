@@ -46,7 +46,7 @@ const TaskDefinitionDiff: React.FC = () => {
       if (isEditMode) {
         // 🔁 Modalità modifica: prova update
         try {
-          await api.put(`/metadata/taskdefs/${normalized.name}`, normalized);
+          await api.post(`/metadata/taskdefs`, [payload]);
           message.success("🔄 Task aggiornato su Conductor!");
         } catch (putError: any) {
           // fallback su POST se PUT non supportato
@@ -59,7 +59,7 @@ const TaskDefinitionDiff: React.FC = () => {
           }
         }
       } else {
-        // ✨ Modalità creazione
+        // Modalità creazione
         await api.post("/metadata/taskdefs", [normalized]);
         message.success("✅ Nuovo task creato su Conductor!");
       }
