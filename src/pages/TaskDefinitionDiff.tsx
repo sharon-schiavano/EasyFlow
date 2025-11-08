@@ -37,7 +37,7 @@ const TaskDefinitionDiff: React.FC = () => {
       const normalized = normalizeTaskDef(parsed);
 
       if (!normalized.name || typeof normalized.name !== "string" || normalized.name.trim() === "") {
-        message.error("❌ Il task deve avere un nome valido!");
+        message.error(" Il task deve avere un nome valido!");
         return;
       }
 
@@ -46,8 +46,8 @@ const TaskDefinitionDiff: React.FC = () => {
       if (isEditMode) {
         // 🔁 Modalità modifica: prova update
         try {
-          await api.post(`/metadata/taskdefs`, [payload]);
-          message.success("🔄 Task aggiornato su Conductor!");
+          await api.post(`/metadata/taskdefs`, [normalized]);
+          message.success(" Task aggiornato su Conductor!");
         } catch (putError: any) {
           // fallback su POST se PUT non supportato
           if (putError.response?.status === 415 || putError.response?.status === 400) {
@@ -61,7 +61,7 @@ const TaskDefinitionDiff: React.FC = () => {
       } else {
         // Modalità creazione
         await api.post("/metadata/taskdefs", [normalized]);
-        message.success("✅ Nuovo task creato su Conductor!");
+        message.success(" Nuovo task creato su Conductor!");
       }
 
       navigate("/definitions?tab=tasks");

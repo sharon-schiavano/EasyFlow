@@ -30,13 +30,20 @@ import {
     CloudOutlined,
     ForkOutlined,
     InteractionOutlined,
+    NodeIndexOutlined,
+    PoweroffOutlined,
+    PlayCircleOutlined,
+    StopOutlined,
 } from "@ant-design/icons";
+import { useRef } from "react";
 
 
 interface WorkflowTask {
     name: string;
     taskReferenceName?: string;
 }
+
+import { flushSync } from "react-dom";
 
 export const TASK_TYPES = [
     "SIMPLE",
@@ -50,41 +57,73 @@ export const TASK_TYPES = [
     "COMPENSATION",
 ] as const;
 
+// Aggiungiamo anche i system task e quelli speciali (START/END)
+export type TaskType =
+    | typeof TASK_TYPES[number]
+    | "JOIN"
+    | "TERMINATE"
+    | "START"
+    | "END";
+
+
 // ✅ Template JSON per ogni tipo di task compatibile con Conductor
 const TASK_TEMPLATES: Record<TaskType, any> = {
+    // 🟢 Task base
     SIMPLE: {
         type: "SIMPLE",
         inputParameters: {},
         startDelay: 0,
         optional: false,
     },
+
+    // 🌐 HTTP request
     HTTP: {
         type: "HTTP",
         inputParameters: {
             http_request: {
                 uri: "https://api.example.com",
                 method: "GET",
+                headers: {},
+                body: {},
             },
         },
+        startDelay: 0,
+        optional: false,
     },
-    EVENT: {
-        type: "EVENT",
-        inputParameters: {
-            sink: "conductor",
-        },
-    },
+
+    // 🧩 Attesa
     WAIT: {
         type: "WAIT",
         inputParameters: {
-            duration: "1m",
+            duration: "1m", // supporta anche 60s o espressioni
         },
     },
+
+    // ⚡ Esecuzione script inline
     LAMBDA: {
         type: "LAMBDA",
         inputParameters: {
             scriptExpression: "return $.input * 2;",
         },
     },
+
+    // 🔔 Evento
+    EVENT: {
+        type: "EVENT",
+        sink: "conductor",
+        inputParameters: {},
+    },
+
+    // 🔄 Sub-workflow
+    SUB_WORKFLOW: {
+        type: "SUB_WORKFLOW",
+        subWorkflowParam: {
+            name: "child_workflow",
+            version: 1,
+        },
+    },
+
+    // 🧵 Fork parallelo
     FORK_JOIN: {
         type: "FORK_JOIN",
         forkTasks: [
@@ -95,6 +134,8 @@ const TASK_TEMPLATES: Record<TaskType, any> = {
                     type: "SIMPLE",
                     inputParameters: {},
                 },
+            ],
+            [
                 {
                     name: "branchB",
                     taskReferenceName: "branchB_ref",
@@ -103,7 +144,10 @@ const TASK_TEMPLATES: Record<TaskType, any> = {
                 },
             ],
         ],
+        joinOn: ["branchA_ref", "branchB_ref"], // collegamento logico al join
     },
+
+    // ⚖️ Decision logic
     DECISION: {
         type: "DECISION",
         caseValueParam: "status",
@@ -125,44 +169,84 @@ const TASK_TEMPLATES: Record<TaskType, any> = {
                 },
             ],
         },
+        defaultCase: [
+            {
+                name: "defaultTask",
+                taskReferenceName: "default_ref",
+                type: "SIMPLE",
+                inputParameters: {},
+            },
+        ],
     },
+
+    // 🩹 Compensation (rollback logic)
     COMPENSATION: {
         type: "COMPENSATION",
         compensationFor: "previous_task_ref",
     },
-    SUB_WORKFLOW: {
-        type: "SUB_WORKFLOW",
-        subWorkflowParam: {
-            name: "child_workflow",
-            version: 1,
+
+    JOIN: { type: "JOIN", joinOn: [] },
+    TERMINATE: { type: "TERMINATE", inputParameters: {} },
+    START: { type: "START" },
+    END: { type: "END" },
+};
+
+export const SYSTEM_TASK_TEMPLATES = {
+    JOIN: {
+        type: "JOIN",
+        joinOn: ["branchA_ref", "branchB_ref"],
+        meta: {
+            multipleInputs: true,
+            multipleOutputs: false,
+            color: "gold",
+        },
+    },
+    TERMINATE: {
+        type: "TERMINATE",
+        inputParameters: {
+            terminationStatus: "FAILED",
+            workflowOutput: {
+                reason: "Workflow terminated manually",
+            },
+        },
+        meta: {
+            isTerminal: true,
+            color: "red",
         },
     },
 };
 
+export const ALL_TASK_TEMPLATES = {
+    ...TASK_TEMPLATES, // la tua mappa principale
+    ...SYSTEM_TASK_TEMPLATES,
+};
 
-export type TaskType = typeof TASK_TYPES[number];
+
 
 
 export default function WorkflowDefinitionEditor() {
     const navigate = useNavigate();
     const { name } = useParams();
     const isEdit = !!name;
+
+    const loadedRef = useRef(false);
     useEffect(() => {
-        if (!name) return;
-      
+        if (!name || loadedRef.current) return;
+        loadedRef.current = true;
+
         const loadWorkflow = async () => {
-          try {
-            const { data } = await api.get(`/metadata/workflow/${encodeURIComponent(name)}`);
-            setJsonText(JSON.stringify(data, null, 2));
-            message.success("Workflow loaded");
-          } catch (err: any) {
-            message.error("Errore nel caricamento del workflow");
-          }
+            try {
+                const { data } = await api.get(`/metadata/workflow/${encodeURIComponent(name)}`);
+                setJsonText(JSON.stringify(data, null, 2));
+                message.success("Workflow loaded");
+            } catch (err: any) {
+                message.error("Errore nel caricamento del workflow");
+            }
         };
-      
+
         loadWorkflow();
-      }, [name]);
-      
+    }, [name]);
+
 
     const [nodes, setNodes, onNodesChange] = useNodesState([]);
     const [edges, setEdges, onEdgesChange] = useEdgesState([]);
@@ -184,93 +268,81 @@ export default function WorkflowDefinitionEditor() {
     useEffect(() => {
         if (nodes.length === 0) {
             setNodes([
-                { id: "start", position: { x: 50, y: 0 }, data: { label: "Start" }, type: "input" },
-                { id: "end", position: { x: 400, y: 600 }, data: { label: "End" }, type: "output" },
+                { id: "start", position: { x: 50, y: 0 }, data: { label: "Start", taskType: "START" }, type: "input" },
+                { id: "end", position: { x: 400, y: 600 }, data: { label: "End", taskType: "END" }, type: "output" },
             ]);
+
         }
     }, []);
 
+
     const handleManualSync = () => {
         try {
-          setIsSyncing(true);
-      
-          if (editMode === "json") {
-            // 🔄 JSON → Graph
-            const wf = JSON.parse(jsonText);
-            if (!wf.tasks) {
-              message.warning("Nessun task trovato nel JSON");
-              return;
-            }
-      
-            const wfNodes = wf.tasks.map((task: any, i: number) => ({
-              id: task.taskReferenceName || `task-${i}`,
-              position: { x: 200, y: i * 150 },
-              data: {
-                label: task.name,
-                taskType: task.type || "SIMPLE",
-              },
-              type: "taskNode",
-            }));
-      
-            const nodes = [
-              { id: "start", position: { x: 50, y: 0 }, data: { label: "Start" }, type: "input" },
-              ...wfNodes,
-              {
-                id: "end",
-                position: { x: 400, y: wfNodes.length * 150 },
-                data: { label: "End" },
-                type: "output",
-              },
-            ];
-      
-            const edges = [
-              { id: "e-start-0", source: "start", target: wfNodes[0]?.id || "end" },
-              wfNodes.slice(0, -1).map((_: any, i: number) => ({
-                id: `e${i}-${i + 1}`,
-                source: wfNodes[i].id,
-                target: wfNodes[i + 1].id,
-              })),
-              { id: "e-last-end", source: wfNodes.at(-1)?.id || "start", target: "end" },
-            ];
-      
-            setNodes(nodes);
-            setEdges(edges);
-            message.success("✅ Grafo aggiornato dal JSON!");
-          } else {
-            // 🔄 Graph → JSON
-            const tasks = nodes
-              .filter((n) => n.id !== "start" && n.id !== "end")
-              .map((n, i) => {
-                const type = (n.data.taskType as TaskType) || "SIMPLE";
-                const template = TASK_TEMPLATES[type] || TASK_TEMPLATES.SIMPLE;
-                return {
-                  name: `${type.toLowerCase()}_${i}`,
-                  taskReferenceName: `${type.toLowerCase()}_${i}_ref`,
-                  ...template,
-                };
-              });
-      
-            const wf = {
-              name: name || "new_workflow",
-              version: 1,
-              tasks,
-              schemaVersion: 2,
-              restartable: true,
-              ownerEmail: "example@lanificiodigitale.com",
-            };
-      
-            setJsonText(JSON.stringify(wf, null, 2));
-            message.success("✅ JSON aggiornato dal grafo!");
-          }
-        } catch (err) {
-          message.error("Errore nella sincronizzazione");
-        } finally {
-          setIsSyncing(false);
-        }
-      };
-      
+            setIsSyncing(true);
 
-    /*
+            if (editMode === "json") {
+                // 🧩 JSON → Graph
+                const wf = JSON.parse(jsonText);
+                const { nodes, edges } = parseWorkflowJson(wf);
+                if (!nodes.length) {
+                    message.warning("⚠️ Nessun task trovato nel JSON");
+                    return;
+                }
+
+                flushSync(() => {
+                    setNodes([
+                        { id: "start", position: { x: 50, y: 0 }, data: { label: "Start" }, type: "input" },
+                        ...nodes,
+                        {
+                            id: "end",
+                            position: { x: 400, y: nodes.length * 150 },
+                            data: { label: "End" },
+                            type: "output",
+                        },
+                    ]);
+                    setEdges([
+                        ...edges,
+                        { id: "e-last-end", source: nodes.at(-1)?.id || "start", target: "end" },
+                    ]);
+                });
+
+                message.success("✅ Grafo aggiornato dal JSON!");
+            } else {
+                // 🔁 Graph → JSON
+                const tasks = nodes
+                    .filter((n) => n.id !== "start" && n.id !== "end")
+                    .map((n, i) => {
+                        const type = (n.data.taskType as TaskType) || "SIMPLE";
+                        const template = ALL_TASK_TEMPLATES[type] || ALL_TASK_TEMPLATES.SIMPLE;
+
+                        return {
+                            name: `${type.toLowerCase()}_${i}`,
+                            taskReferenceName: `${type.toLowerCase()}_${i}_ref`,
+                            ...template,
+                        };
+                    });
+
+                const wf = {
+                    name: name || "new_workflow",
+                    version: 1,
+                    tasks,
+                    schemaVersion: 2,
+                    restartable: true,
+                    ownerEmail: "example@lanificiodigitale.com",
+                };
+
+                setJsonText(JSON.stringify(wf, null, 2));
+                message.success("✅ JSON aggiornato dal grafo!");
+            }
+        } catch (err: any) {
+            console.error("Errore sincronizzazione JSON↔Graph:", err);
+            message.error("Errore nella sincronizzazione");
+        } finally {
+            setIsSyncing(false);
+        }
+    };
+
+
     // Carica workflow se in modalità JSON (visualizzazione)
     useEffect(() => {
         // Evita di rigenerare nodi quando l’utente lavora in modalità grafica
@@ -334,7 +406,7 @@ export default function WorkflowDefinitionEditor() {
             .filter((n) => n.id !== "start" && n.id !== "end")
             .map((n, i) => {
                 const type = (n.data.taskType as TaskType) || "SIMPLE";
-                const template = TASK_TEMPLATES[type] || TASK_TEMPLATES.SIMPLE;
+                const template = ALL_TASK_TEMPLATES[type] || ALL_TASK_TEMPLATES.SIMPLE;
 
                 return {
                     name: `${type.toLowerCase()}_${i}`,
@@ -364,7 +436,8 @@ export default function WorkflowDefinitionEditor() {
         // Cleanup
         return () => clearTimeout(timeout);
     }, [nodes, edges, editMode]);
-*/
+
+
 
 
 
@@ -432,15 +505,14 @@ export default function WorkflowDefinitionEditor() {
 
     const TaskPalette: React.FC<{ onAdd: (type: TaskType) => void }> = ({ onAdd }) => (
         <Space wrap>
-            {TASK_TYPES.map((t) => (
-                <Button
-                    key={t}
-                    size="small"
-                    onClick={() => onAdd(t)}
-                    style={{ fontWeight: 500 }}
-                >
-                    {t}
-                </Button>
+            {([...TASK_TYPES, "JOIN", "TERMINATE", "START", "END"] as TaskType[]).map((t) => (<Button
+                key={t}
+                size="small"
+                onClick={() => onAdd(t)}
+                style={{ fontWeight: 500 }}
+            >
+                {t}
+            </Button>
             ))}
         </Space>
     );
@@ -448,31 +520,71 @@ export default function WorkflowDefinitionEditor() {
 
     const onSave = async () => {
         try {
-          const wf = JSON.parse(jsonText);
-      
-          // 🔹 Pulisci i campi non supportati dall’API standard
-          const payload = {
-            name: wf.name,
-            version: wf.version,
-            description: wf.description || "Generated from Workflow Editor",
-            tasks: wf.tasks,
-            schemaVersion: 2
-          };
-      
-          if (isEdit) {
-            await api.put(`/metadata/workflow/${encodeURIComponent(wf.name)}`, payload);
-            message.success("Workflow updated successfully");
-          } else {
-            await api.post(`/metadata/workflow`, payload);
-            message.success("Workflow created successfully");
-          }
-          navigate("/definitions");
+            const wf = JSON.parse(jsonText);
+
+            // 🔹 Normalizza il payload per Conductor
+            const payload = {
+                name: wf.name || "new_workflow",
+                description: wf.description || "Generated from Workflow Editor",
+                version: wf.version || 1,
+                tasks: (wf.tasks || []).map((t: any) => ({
+                    name: t.name,
+                    taskReferenceName: t.taskReferenceName,
+                    type: t.type,
+                    inputParameters: t.inputParameters || {},
+                    startDelay: t.startDelay || 0,
+                    optional: t.optional ?? false,
+                    decisionCases: t.decisionCases || {},
+                    defaultCase: t.defaultCase || [],
+                    forkTasks: t.forkTasks || [],
+                    joinOn: t.joinOn || [],
+                    asyncComplete: t.asyncComplete ?? false
+                })),
+                inputParameters: wf.inputParameters || [],
+                outputParameters: wf.outputParameters || {},
+                failureWorkflow: wf.failureWorkflow || "",
+                schemaVersion: wf.schemaVersion || 2,
+                restartable: wf.restartable ?? true,
+                workflowStatusListenerEnabled: wf.workflowStatusListenerEnabled ?? false,
+                ownerEmail: wf.ownerEmail || "example@lanificiodigitale.com",
+                timeoutPolicy: wf.timeoutPolicy || "ALERT_ONLY",
+                timeoutSeconds: wf.timeoutSeconds || 0,
+                variables: wf.variables || {},
+                inputTemplate: wf.inputTemplate || {},
+                metadata: wf.metadata || {},
+                maskedFields: wf.maskedFields || [],
+            };
+
+            // 🔍 Validazione base prima del submit
+            if (!payload.tasks.length) {
+                message.warning("⚠️ Nessun task nel workflow");
+                return;
+            }
+            if (!payload.name.trim()) {
+                message.warning("⚠️ Nome workflow mancante");
+                return;
+            }
+
+            // 🔹 Chiamata API
+            if (isEdit) {
+                await api.put(`/metadata/workflow`, payload);
+                message.success("Workflow aggiornato con successo");
+            } else {
+                console.log("Payload inviato a Conductor:", payload);
+                await api.post(`/metadata/workflow`, payload);
+                message.success("Workflow creato con successo");
+            }
+
+            navigate("/definitions");
         } catch (err: any) {
-          console.error("Errore API:", err.response?.data || err.message);
-          message.error(err.response?.data?.message || "Invalid JSON or API error");
+            console.error("Conductor error detail:", err.response?.data);
+            console.error("Errore API:", err.response?.data || err.message);
+            message.error(err.response?.data?.message || "Errore nel salvataggio del workflow");
         }
-      };
-      
+    };
+
+
+
 
     const nodeColor = (type?: TaskType) => {
         switch (type) {
@@ -483,6 +595,11 @@ export default function WorkflowDefinitionEditor() {
             case "COMPENSATION": return "rgba(211, 173, 247, 0.65)";
             case "WAIT": return "rgba(240, 240, 240, 0.65)";
             case "EVENT": return "rgba(255, 173, 210, 0.65)";
+            case "JOIN": return "rgba(250, 173, 20, 0.65)"; // giallo dorato
+            case "TERMINATE": return "rgba(255, 77, 79, 0.65)"; // rosso acceso
+            case "START": return "rgba(82, 196, 26, 0.65)"; // verde
+            case "END": return "rgba(24, 144, 255, 0.65)"; // blu
+
             default: return "rgba(230, 247, 255, 0.65)";
         }
     };
@@ -497,6 +614,10 @@ export default function WorkflowDefinitionEditor() {
         LAMBDA: <CloudOutlined style={{ color: "#13c2c2" }} />,
         SUB_WORKFLOW: <BranchesOutlined style={{ color: "#722ed1" }} />,
         COMPENSATION: <BranchesOutlined style={{ color: "#531dab" }} />,
+        JOIN: <NodeIndexOutlined style={{ color: "#faad14", fontSize: 20 }} />,
+        TERMINATE: <PoweroffOutlined style={{ color: "#ff4d4f", fontSize: 20 }} />,
+        START: <PlayCircleOutlined style={{ color: "#52c41a", fontSize: 20 }} />,
+        END: <StopOutlined style={{ color: "#1890ff", fontSize: 20 }} />,
     };
 
     const nodeTypes = {
@@ -569,6 +690,69 @@ export default function WorkflowDefinitionEditor() {
         ),
     };
 
+    // --- Traduzione JSON → Grafo ---
+    const parseWorkflowJson = (workflowJson: any) => {
+        if (!workflowJson || !workflowJson.tasks) {
+            message.warning("Il JSON del workflow non contiene task validi");
+            return { nodes: [], edges: [] };
+        }
+
+        const tasks = workflowJson.tasks;
+        const nodes = tasks.map((task: any, idx: number) => ({
+            id: task.taskReferenceName || `task_${idx}`,
+            type: "default",
+            position: { x: 250 * idx, y: 100 }, // posizione base orizzontale
+            data: {
+                label: `${task.name || "Task"} (${task.type || "UNKNOWN"})`,
+                taskType: task.type,
+                referenceName: task.taskReferenceName,
+            },
+        }));
+
+        const edges: any[] = [];
+
+        tasks.forEach((task: any) => {
+            // Collegamenti diretti (campo "next")
+            if (Array.isArray(task.next)) {
+                task.next.forEach((nextTaskRef: string) => {
+                    edges.push({
+                        id: `${task.taskReferenceName}-${nextTaskRef}`,
+                        source: task.taskReferenceName,
+                        target: nextTaskRef,
+                    });
+                });
+            }
+
+            // Decision / Fork / Join logic
+            if (task.type === "DECISION" && task.decisionCases) {
+                Object.entries(task.decisionCases).forEach(([caseName, caseTasks]: any) => {
+                    if (Array.isArray(caseTasks)) {
+                        caseTasks.forEach((subTask: any) => {
+                            edges.push({
+                                id: `${task.taskReferenceName}-${subTask.taskReferenceName}-${caseName}`,
+                                source: task.taskReferenceName,
+                                target: subTask.taskReferenceName,
+                                label: `case: ${caseName}`,
+                            });
+                        });
+                    }
+                });
+            }
+
+            if (task.type === "FORK_JOIN" && Array.isArray(task.forkTasks)) {
+                task.forkTasks.flat().forEach((subTask: any) => {
+                    edges.push({
+                        id: `${task.taskReferenceName}-${subTask.taskReferenceName}`,
+                        source: task.taskReferenceName,
+                        target: subTask.taskReferenceName,
+                        label: "fork",
+                    });
+                });
+            }
+        });
+
+        return { nodes, edges };
+    };
 
 
     return (
@@ -598,7 +782,7 @@ export default function WorkflowDefinitionEditor() {
                     >
                         Sync JSON ↔ Graph
                     </Button>
-                    
+
                 </Space>
             }
         >
@@ -685,18 +869,17 @@ export default function WorkflowDefinitionEditor() {
                                     gap: 6,
                                 }}
                             >
-                                {TASK_TYPES.map((t) => (
-                                    <Button
-                                        key={t}
-                                        size="small"
-                                        style={{ fontWeight: 500, cursor: "pointer" }}
-                                        onClick={(e) => {
-                                            e.stopPropagation();
-                                            onAddTask(t);
-                                        }}
-                                    >
-                                        {t}
-                                    </Button>
+                                {([...TASK_TYPES, "JOIN", "TERMINATE", "START", "END"] as TaskType[]).map((t) => (<Button
+                                    key={t}
+                                    size="small"
+                                    style={{ fontWeight: 500, cursor: "pointer" }}
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        onAddTask(t);
+                                    }}
+                                >
+                                    {t}
+                                </Button>
                                 ))}
                             </div>
                         )}

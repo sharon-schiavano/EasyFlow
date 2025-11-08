@@ -18,7 +18,7 @@ E' dove il frontend viene connesso al backend Conductor.
 - componenti visivi AntD usati nelle tabelle (Executions, Definitions, ecc.)
 */
 
-import { Refine } from "@refinedev/core";
+import { Refine, useGo } from "@refinedev/core";
 import type { IResourceItem, DataProvider, HttpError } from "@refinedev/core";
 import { useTable, useSelect } from "@refinedev/antd";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -61,6 +61,7 @@ import EventHandlerEditor from "./pages/EventHandlerEditor";
 import EventHandlerDiff from "./pages/EventHandlerDiff";      // schermata intermedia in modalità review
 import WorkflowbenchPage from "./pages/WorkflowWorkbench";
 import ExecutionDetail from "./pages/ExecutionDetail";
+import TaskExecutionDetail from "./pages/TaskExecutionDetail";
 
 
 
@@ -251,23 +252,44 @@ export const q01OrchProvider: DataProvider = {
       const updateFrom = pickFilter(filters, "updateFrom") as string | undefined;
       const updateTo = pickFilter(filters, "updateTo") as string | undefined;
       const lucene = pickFilter(filters, "lucene") as string | undefined;
-
-
+    
       const clauses: string[] = [];
       if (taskName) clauses.push(`taskType = "${taskName}"`);
       if (taskId) clauses.push(`taskId = "${taskId}"`);
-      if (status) clauses.push(`status = "${status}"`);
+      if (tStatus) clauses.push(`status = "${tStatus}"`);
       if (taskType) clauses.push(`taskDefName = "${taskType}"`);
       if (updateFrom) clauses.push(`updateTime > ${toMs(updateFrom)}`);
       if (updateTo) clauses.push(`updateTime < ${toMs(updateTo)}`);
-
-      const body: any = { start, size, freeText: lucene || "", query: clauses.join(" AND ") || undefined };
-      if (sort) body.sort = sort;
-
-      const { data } = await api.post("/tasks/search", body);
+    
+      const params: any = {
+        start,
+        size,
+        freeText: lucene || "",
+      };
+      if (clauses.length) params.query = clauses.join(" AND ");
+      if (sort) params.sort = sort;
+    
+      let data;
+    
+      try {
+        // ✅ tenta POST (per Orkes Cloud)
+        const res = await api.post("/tasks/search", {
+          query: clauses.join(" AND ") || "*",
+          start,
+          size,
+          sort: sort || "updateTime:DESC",
+        });
+        data = res.data;
+        if (!data?.results?.length) throw new Error("empty"); // forza fallback se vuoto
+      } catch (err) {
+        // ✅ fallback automatico per la tua versione locale
+        const res = await api.get("/tasks/search", { params });
+        data = res.data;
+      }
+    
       const results = (data?.results || []) as any[];
       const total = Number(data?.totalHits ?? results.length);
-
+    
       const mapped: TaskExecutionRow[] = results.map((r: any, i: number) => ({
         id: `${start + i}-${r.taskId}`,
         taskId: r.taskId,
@@ -276,9 +298,10 @@ export const q01OrchProvider: DataProvider = {
         updateTime: new Date(r.updateTime).toISOString(),
         status: r.status,
       }));
-
+    
       return { data: mapped, total } as any;
     }
+    
 
     // chiama /metadata/workflow per ottenere tutte le versioni registrate
     // raggruppa i workflow per nome, calcola il lateversion
@@ -584,7 +607,10 @@ const TasksTab: React.FC = () => {
     initialSorter: [{ field: "updateTime", order: "desc" }],
     syncWithLocation: true,
   });
+
+  const { show } = useNavigation();
   const [form] = Form.useForm();
+  const go = useGo();
 
   const applySearch = () => {
     const v = form.getFieldsValue();
@@ -600,12 +626,49 @@ const TasksTab: React.FC = () => {
   };
 
   const columns: ColumnsType<TaskExecutionRow> = useMemo(() => ([
-    { title: "updateTime", dataIndex: "updateTime", render: (v: string) => dayjs(v).format("YYYY-MM-DD HH:mm:ss"), width: 220 },
-    { title: "taskId", dataIndex: "taskId", ellipsis: true },
+    {
+      title: "updateTime",
+      dataIndex: "updateTime",
+      sorter: true,
+      render: (v: string) => dayjs(v).format("YYYY-MM-DD HH:mm:ss"),
+      width: 220,
+    },
+    {
+      title: "taskId",
+      dataIndex: "taskId",
+      width: 220,
+      render: (id: string) => (
+        <Typography.Link
+          onClick={() => go({ to: `/executions/task/${id}` })}
+          style={{ wordBreak: "break-all", cursor: "pointer" }}
+        >
+          {id}
+        </Typography.Link>
+      ),
+    },
     { title: "taskType", dataIndex: "taskType", width: 220 },
     { title: "workflowType", dataIndex: "workflowType", width: 220 },
-    { title: "status", dataIndex: "status", width: 140, render: (s: string) => <Tag>{s}</Tag> },
-  ]), []);
+    {
+      title: "status",
+      dataIndex: "status",
+      width: 140,
+      render: (s: string) => {
+        const colorMap: Record<string, string> = {
+          COMPLETED: "green",
+          IN_PROGRESS: "blue",
+          FAILED: "red",
+          TIMED_OUT: "orange",
+          SCHEDULED: "geekblue",
+          CANCELED: "magenta",
+        };
+        return (
+          <Tag color={colorMap[s] || "default"} style={{ fontWeight: 500 }}>
+            {s}
+          </Tag>
+        );
+      },
+    },
+  ]), [show]);
 
   return ( //tabella executions tasks
     <>
@@ -660,9 +723,7 @@ const TasksTab: React.FC = () => {
         <Table {...tableProps} columns={columns} rowKey={(r) => r.id} bordered size="middle" />
       </Card>
     </>
-  );
-
-};
+  );};
 
 /* riepilogo
   useTable collega la UI al DataProvider
@@ -928,6 +989,8 @@ export default function ConductorRefineModule() {
             <Route path="/executions/:workflowId" element={<ExecutionDetail />} />
             <Route path="/executions/show/:workflowId" element={<ExecutionDetail />} />
             <Route path="/definitions/show/:name" element={<WorkFlowDefinitionEditor />} />
+            <Route path="/executions/task/:taskId" element={<TaskExecutionDetail />} />
+
 
 
 

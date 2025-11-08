@@ -102,6 +102,7 @@ const WorkflowWorkbench: React.FC = () => {
 
             setRunHistory((prev) => [run, ...prev]);
             message.success(`Workflow "${name}" avviato`);
+            go({ to: `/executions/${data}` });
         } catch (err: any) {
             console.error(err);
             message.error("Errore nell'avvio del workflow");
@@ -247,3 +248,7 @@ const WorkflowWorkbench: React.FC = () => {
 };
 
 export default WorkflowWorkbench;
+function go(arg0: { to: string; }) {
+    throw new Error("Function not implemented.");
+}
+
