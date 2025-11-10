@@ -6,12 +6,12 @@ import ReactFlow, {
     Background,
     useEdgesState,
     useNodesState,
-    addEdge,
     MarkerType,
     type Edge,
-    type OnConnect,
     type OnEdgeUpdateFunc,
     ConnectionMode,
+    applyEdgeChanges,
+    type EdgeChange,
 } from "reactflow";
 
 import "reactflow/dist/style.css";
@@ -44,6 +44,8 @@ interface WorkflowTask {
 }
 
 import { flushSync } from "react-dom";
+import { Drawer } from "antd";
+
 
 export const TASK_TYPES = [
     "SIMPLE",
@@ -221,6 +223,54 @@ export const ALL_TASK_TEMPLATES = {
     ...SYSTEM_TASK_TEMPLATES,
 };
 
+// ---- Edge helpers (stile unico + pulizia) ----
+const EDGE_STYLE = {
+    type: "smoothstep" as const,
+    animated: true,
+    markerEnd: { type: MarkerType.ArrowClosed },
+    updatable: true,
+};
+
+
+// ID deterministico: una sola edge per coppia source->target
+const makeEdge = (source: string, target: string, extra: any = {}) => ({
+    id: `e-${source}->${target}`,
+    source,
+    target,
+    ...EDGE_STYLE,
+    ...extra,
+});
+
+const dedupeEdges = (list: any[]) => {
+    const seen = new Set<string>();
+    return list.filter((e) => {
+        const k = `${e.source}->${e.target}`;
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+    });
+};
+
+
+const sanitizeEdges = (nodesArr: any[], edgesArr: any[]) => {
+    const ids = new Set(nodesArr.map((n: any) => n.id));
+    return edgesArr.filter((e: any) => ids.has(e.source) && ids.has(e.target));
+};
+
+const WF_DEFAULT = {
+    name: "",
+    description: "",
+    version: 1,
+    tasks: [],
+    inputParameters: [],
+    outputParameters: {},
+    schemaVersion: 2,
+    restartable: true,
+    workflowStatusListenerEnabled: false,
+    ownerEmail: "example@lanificiodigitale.com",
+    timeoutPolicy: "ALERT_ONLY",
+    timeoutSeconds: 0,
+};
 
 
 
@@ -230,6 +280,7 @@ export default function WorkflowDefinitionEditor() {
     const isEdit = !!name;
 
     const loadedRef = useRef(false);
+
     useEffect(() => {
         if (!name || loadedRef.current) return;
         loadedRef.current = true;
@@ -252,6 +303,35 @@ export default function WorkflowDefinitionEditor() {
     const [edges, setEdges, onEdgesChange] = useEdgesState([]);
     const [jsonText, setJsonText] = useState("{\n  \n}");
     const [editMode, setEditMode] = useState<"json" | "graph">("json");
+    const [jsonErr, setJsonErr] = useState<{ msg: string; line: number; col: number } | null>(null); //// errore JSON (per bordo rosso + toast con riga/colonna)
+    const [lastSyncedJson, setLastSyncedJson] = useState<string>(""); //// ultimo JSON con cui abbiamo fatto json->graph (serve per non ricostruire inutilmente)
+    const [isDrawerOpen, setDrawerOpen] = useState(false);
+
+
+    // sotto gli useState
+    const firstModeChangeRef = useRef(true);
+    const prevModeRef = useRef<"json" | "graph">(editMode);
+    type SyncDirection = "json->graph" | "graph->json";
+
+
+    useEffect(() => {
+        if (isSyncing) return;
+
+        if (editMode === "graph") {
+            if (!jsonErr && jsonText !== lastSyncedJson) {
+                handleManualSync({ silent: true, direction: "json->graph" });
+            }
+            return;
+        }
+
+        if (editMode === "json") {
+            handleManualSync({ silent: true, direction: "graph->json" });
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [editMode]);
+
+
+
     const styledEdges = edges.map((e) => ({
         ...e,
         style: {
@@ -266,182 +346,188 @@ export default function WorkflowDefinitionEditor() {
     const [isSyncing, setIsSyncing] = useState(false);
 
     useEffect(() => {
-        if (nodes.length === 0) {
-            setNodes([
-                { id: "start", position: { x: 50, y: 0 }, data: { label: "Start", taskType: "START" }, type: "input" },
-                { id: "end", position: { x: 400, y: 600 }, data: { label: "End", taskType: "END" }, type: "output" },
-            ]);
+        if (nodes.length > 0 && jsonText.trim() === "{\n  \n}") {
+            setJsonText(JSON.stringify(WF_DEFAULT, null, 2));
+        }
+    }, [nodes]);
 
+
+    useEffect(() => {
+        if (nodes.length === 0) {
+            flushSync(() => {
+                setNodes([
+                    { id: "start", position: { x: 50, y: 0 }, data: { label: "Start", taskType: "START" }, type: "input" },
+                    { id: "end", position: { x: 400, y: 600 }, data: { label: "End", taskType: "END" }, type: "output" },
+                ]);
+            });
         }
     }, []);
 
+    function orderTasksFromGraph(
+        nodes: any[],
+        edges: { source: string; target: string }[]
+    ) {
+        const tasks = nodes.filter(n => n.id !== "start" && n.id !== "end");
+        const idSet = new Set(tasks.map(t => t.id));
+        const incoming = new Map<string, number>();
+        const nexts = new Map<string, string[]>();
 
-    const handleManualSync = () => {
+        tasks.forEach(n => { incoming.set(n.id, 0); nexts.set(n.id, []); });
+
+        edges.forEach(e => {
+            if (idSet.has(e.source) && idSet.has(e.target)) {
+                incoming.set(e.target, (incoming.get(e.target) || 0) + 1);
+                nexts.get(e.source)!.push(e.target);
+            }
+        });
+
+        // primo nodo: quello target di start oppure chi non ha incoming
+        const first =
+            edges.find(e => e.source === "start" && idSet.has(e.target))?.target ||
+            tasks.find(n => (incoming.get(n.id) || 0) === 0)?.id;
+
+        const ordered: any[] = [];
+        const visited = new Set<string>();
+
+        let cur = first;
+        while (cur && !visited.has(cur)) {
+            const node = tasks.find(n => n.id === cur);
+            if (!node) break;
+            ordered.push(node);
+            visited.add(cur);
+            cur = (nexts.get(cur) || [])[0];  // catena principale
+        }
+
+        // eventuali rami non visitati (join/fork): append in coda
+        tasks.forEach(n => { if (!visited.has(n.id)) ordered.push(n); });
+
+        // fallback: se non abbiamo trovato niente, usa ordinamento per Y
+        if (!ordered.length) {
+            return tasks.slice().sort((a, b) => a.position?.y - b.position?.y);
+        }
+        return ordered;
+    }
+
+    const safeParseJson = (text: string) => {
+        try {
+            const obj = JSON.parse(text);
+            setJsonErr(null);
+            return obj;
+        } catch (e: any) {
+            // prova a estrarre la "position N" dall'errore standard del V8
+            const m = /position (\d+)/.exec(e.message);
+            if (m) {
+                const pos = Number(m[1]);
+                const upto = text.slice(0, pos);
+                const line = upto.split("\n").length;
+                const col = pos - (upto.lastIndexOf("\n") + 1);
+                setJsonErr({ msg: e.message, line, col });
+                message.error(`JSON non valido (riga ${line}, col ${col})`);
+            } else {
+                setJsonErr({ msg: e.message, line: -1, col: -1 });
+                message.error("JSON non valido");
+            }
+            throw e;
+        }
+    };
+
+
+    // SOSTITUISCI interamente handleManualSync con questa versione
+    const handleManualSync = (
+        { silent = false, direction }: { silent?: boolean; direction?: SyncDirection } = {}
+    ) => {
         try {
             setIsSyncing(true);
 
-            if (editMode === "json") {
-                // 🧩 JSON → Graph
-                const wf = JSON.parse(jsonText);
-                const { nodes, edges } = parseWorkflowJson(wf);
-                if (!nodes.length) {
-                    message.warning("⚠️ Nessun task trovato nel JSON");
+            const dir: SyncDirection =
+                direction ?? (editMode === "json" ? "json->graph" : "graph->json");
+
+            if (dir === "json->graph") {
+                if (jsonText === lastSyncedJson) {
+                    // se farai autosync, lascia silenzioso; niente toast qui
                     return;
                 }
 
+                // 1) parse sicuro
+                const wf = safeParseJson(jsonText);
+
+                // 2) costruisci grafo dal JSON
+                const { nodes: gNodes, edges: gEdges } = parseWorkflowJson(wf, { silent });
+
+                // 3) preserva posizioni di start/end se già presenti
+                const startPos = nodes.find(n => n.id === "start")?.position || { x: 50, y: 0 };
+                const endPos = nodes.find(n => n.id === "end")?.position
+                    || { x: 400, y: Math.max(150, gNodes.length * 150) };
+
+                const baseNodes = [
+                    { id: "start", position: startPos, data: { label: "Start", taskType: "START" }, type: "input" },
+                    ...gNodes,
+                    { id: "end", position: endPos, data: { label: "End", taskType: "END" }, type: "output" },
+                ];
+
+                // 4) bordi impliciti start→primo e ultimo→end
+                const withBounds = [
+                    ...(gNodes.length ? [makeEdge("start", gNodes[0].id)] : []),
+                    ...gEdges,
+                    ...(gNodes.length ? [makeEdge(gNodes[gNodes.length - 1].id, "end")] : []),
+                ];
+
+                // 5) pulizia + dedupe UNA SOLA VOLTA
+                const cleaned = dedupeEdges(sanitizeEdges(baseNodes, withBounds));
+
                 flushSync(() => {
-                    setNodes([
-                        { id: "start", position: { x: 50, y: 0 }, data: { label: "Start" }, type: "input" },
-                        ...nodes,
-                        {
-                            id: "end",
-                            position: { x: 400, y: nodes.length * 150 },
-                            data: { label: "End" },
-                            type: "output",
-                        },
-                    ]);
-                    setEdges([
-                        ...edges,
-                        { id: "e-last-end", source: nodes.at(-1)?.id || "start", target: "end" },
-                    ]);
+                    setNodes(baseNodes);
+                    setEdges(cleaned);
                 });
 
-                message.success("✅ Grafo aggiornato dal JSON!");
+                setLastSyncedJson(jsonText);
+                if (!silent) message.success("✅ Grafo aggiornato dal JSON!");
             } else {
-                // 🔁 Graph → JSON
-                const tasks = nodes
-                    .filter((n) => n.id !== "start" && n.id !== "end")
-                    .map((n, i) => {
-                        const type = (n.data.taskType as TaskType) || "SIMPLE";
-                        const template = ALL_TASK_TEMPLATES[type] || ALL_TASK_TEMPLATES.SIMPLE;
+                // EXPORT: Graph → JSON
+                const ordered = orderTasksFromGraph(nodes, edges);
 
-                        return {
-                            name: `${type.toLowerCase()}_${i}`,
-                            taskReferenceName: `${type.toLowerCase()}_${i}_ref`,
-                            ...template,
-                        };
-                    });
+                const tasks = ordered.map((n, i) => {
+                    const type = (n.data?.taskType as TaskType) || "SIMPLE";
+                    const template = ALL_TASK_TEMPLATES[type] || ALL_TASK_TEMPLATES.SIMPLE;
+                    return {
+                        name: `${type.toLowerCase()}_${i}`,
+                        taskReferenceName: `${type.toLowerCase()}_${i}_ref`,
+                        ...template,
+                    };
+                });
 
-                const wf = {
-                    name: name || "new_workflow",
-                    version: 1,
-                    tasks,
-                    schemaVersion: 2,
-                    restartable: true,
-                    ownerEmail: "example@lanificiodigitale.com",
-                };
+                const wf = { ...WF_DEFAULT, name: name || WF_DEFAULT.name, tasks };
+                const text = JSON.stringify(wf, null, 2);
+                setJsonText(text);
+                setLastSyncedJson(text);
 
-                setJsonText(JSON.stringify(wf, null, 2));
-                message.success("✅ JSON aggiornato dal grafo!");
+                if (!silent) message.success("✅ JSON aggiornato dal grafo!");
             }
-        } catch (err: any) {
+        } catch (err) {
             console.error("Errore sincronizzazione JSON↔Graph:", err);
-            message.error("Errore nella sincronizzazione");
+            if (!silent && !jsonErr) message.error("Errore nella sincronizzazione");
         } finally {
             setIsSyncing(false);
         }
     };
 
-
-    // Carica workflow se in modalità JSON (visualizzazione)
     useEffect(() => {
-        // Evita di rigenerare nodi quando l’utente lavora in modalità grafica
-        if (editMode !== "json" || isSyncing) return;
-
-        try {
-            const wf = JSON.parse(jsonText);
-            if (!wf.tasks) return;
-
-            // Genera i nodi dai task del JSON
-            const wfNodes = wf.tasks.map((task: any, i: number) => ({
-                id: task.taskReferenceName || `task-${i}`,
-                position: { x: 200, y: i * 150 },
-                data: {
-                    label: task.name,
-                    taskType: task.type || "SIMPLE", // così manteniamo il tipo anche nei nodi
-                },
-                type: "taskNode",
-            }));
-
-            // Aggiungi nodi fissi "Start" e "End"
-            const nodes = [
-                { id: "start", position: { x: 50, y: 0 }, data: { label: "Start" }, type: "input" },
-                ...wfNodes,
-                {
-                    id: "end",
-                    position: { x: 400, y: wfNodes.length * 150 },
-                    data: { label: "End" },
-                    type: "output",
-                },
-            ];
-
-            // Crea edges sequenziali (semplici per ora)
-            const edges = [
-                { id: "e-start-0", source: "start", target: wfNodes[0]?.id || "end" },
-                ...wfNodes.slice(0, -1).map((n: any, i: number) => ({
-                    id: `e${i}-${i + 1}`,
-                    source: wfNodes[i].id,
-                    target: wfNodes[i + 1].id,
-                })),
-                { id: "e-last-end", source: wfNodes.at(-1)?.id || "start", target: "end" },
-            ];
-
-            setNodes(nodes);
-            setEdges(edges);
-        } catch (err) {
-            console.warn("JSON non valido, impossibile generare nodi");
-        }
-    }, [jsonText, editMode]); // aggiungi anche editMode tra le dipendenze
-
+        if (editMode !== "graph" || isSyncing) return;
+        handleManualSync({ silent: true, direction: "graph->json" });
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [nodes, edges]);
 
     useEffect(() => {
-        // Esegui solo quando siamo in modalità "graph" (editor visuale)
-        if (editMode !== "graph") return;
-
-        // Impedisce il loop con l'altro useEffect (JSON → grafo)
-        setIsSyncing(true);
-
-        // Costruisci l'array dei task in base ai nodi visivi
-        const tasks = nodes
-            .filter((n) => n.id !== "start" && n.id !== "end")
-            .map((n, i) => {
-                const type = (n.data.taskType as TaskType) || "SIMPLE";
-                const template = ALL_TASK_TEMPLATES[type] || ALL_TASK_TEMPLATES.SIMPLE;
-
-                return {
-                    name: `${type.toLowerCase()}_${i}`,
-                    taskReferenceName: `${type.toLowerCase()}_${i}_ref`,
-                    ...template,
-                };
-            });
-
-        // Costruisci l'oggetto workflow completo
-        const wf = {
-            name: name || "new_workflow",
-            description: "Automatically generated workflow",
-            version: 1,
-            tasks,
-            schemaVersion: 2,
-            restartable: true,
-            ownerEmail: "example@lanificiodigitale.com",
-        };
-
-
-        // Aggiorna il JSON in modo sicuro
-        setJsonText(JSON.stringify(wf, null, 2));
-
-        // Rilascia il flag dopo breve timeout per evitare rimbalzi con JSON→graph
-        const timeout = setTimeout(() => setIsSyncing(false), 200);
-
-        // Cleanup
-        return () => clearTimeout(timeout);
-    }, [nodes, edges, editMode]);
-
-
-
+        // se qualche edge puntasse a nodi non più presenti, sparisce qui
+        setEdges((eds) => sanitizeEdges(nodes, eds));
+    }, [nodes]);
 
 
     const onAddTask = (type: TaskType) => {
+        if (type === "START" || type === "END") {
+            message.info("Start/End sono elementi decorativi e non si aggiungono come task.");
+            return;
+        }
         const uniqueId = `${type.toLowerCase()}-${Date.now()}`;
         const yPos =
             100 + nodes.filter((n) => n.id !== "start" && n.id !== "end").length * 120;
@@ -463,26 +549,10 @@ export default function WorkflowDefinitionEditor() {
                 .at(-1);
 
             const newEdge = prev
-                ? {
-                    id: `e-${prev.id}-${uniqueId}`,
-                    source: prev.id,
-                    target: uniqueId,
-                    type: "smoothstep",
-                    animated: true,
-                    markerEnd: { type: MarkerType.ArrowClosed },
-                    updatable: true, // consente lo spostamento della freccia
-                }
-                : {
-                    id: `e-start-${uniqueId}`,
-                    source: "start",
-                    target: uniqueId,
-                    type: "smoothstep",
-                    animated: true,
-                    markerEnd: { type: MarkerType.ArrowClosed },
-                    updatable: true, // anche qui
-                };
+                ? makeEdge(prev.id, uniqueId)
+                : makeEdge("start", uniqueId);
 
-            setEdges((eds) => [...eds, newEdge]);
+            setEdges((eds) => dedupeEdges([...eds, newEdge]));
 
             return updatedNodes;
         });
@@ -499,21 +569,64 @@ export default function WorkflowDefinitionEditor() {
     const onNodesChangeSafe = (changes: any) => {
         const filtered = changes.filter(
             (c: any) => !(c.type === "remove" && (c.id === "start" || c.id === "end"))
-        );
-        onNodesChange(filtered);
+          );
+
+        const removedIds: string[] = changes
+            .filter((c: any) => c.type === "remove")
+            .map((c: any) => c.id);
+
+            if (removedIds.length) {
+                setEdges((eds) => {
+                  let next = eds;
+            
+                  for (const rid of removedIds) {
+                    // predecessori (-> rid) e successori (rid ->)
+                    const preds = next.filter(e => e.target === rid).map(e => e.source);
+                    const succs = next.filter(e => e.source === rid).map(e => e.target);
+            
+                    // rimuovi archi che toccano il nodo
+                    next = next.filter(e => e.source !== rid && e.target !== rid);
+            
+                    // ponteggia: predecessori -> successori
+                    preds.forEach(p => {
+                      succs.forEach(s => {
+                        if (p !== s) next.push(makeEdge(p, s));
+                      });
+                    });
+                  }
+            
+                  // pulizia finale
+                  const remainingNodes = nodes.filter(n => !removedIds.includes(n.id));
+                  return dedupeEdges(sanitizeEdges(remainingNodes, next));
+                });
+              }
+            
+              onNodesChange(filtered);
+            };
+
+    const onEdgesChangeSafe = (changes: EdgeChange[]) => {
+        setEdges((eds) => sanitizeEdges(nodes, applyEdgeChanges(changes, eds)));
     };
+
+
 
     const TaskPalette: React.FC<{ onAdd: (type: TaskType) => void }> = ({ onAdd }) => (
         <Space wrap>
-            {([...TASK_TYPES, "JOIN", "TERMINATE", "START", "END"] as TaskType[]).map((t) => (<Button
-                key={t}
-                size="small"
-                onClick={() => onAdd(t)}
-                style={{ fontWeight: 500 }}
-            >
-                {t}
-            </Button>
-            ))}
+            {editMode === "graph" && (
+                <div style={{ position: "absolute", bottom: 12, left: 12, background: "rgba(255,255,255,0.97)", padding: "8px 12px", borderRadius: 8, boxShadow: "0 2px 8px rgba(0,0,0,0.15)", zIndex: 9999, display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {([...TASK_TYPES, "JOIN", "TERMINATE"] as TaskType[]).map((t) => (
+                        <Button
+                            key={t}
+                            size="small"
+                            style={{ fontWeight: 500, cursor: "pointer" }}
+                            onClick={(e) => { e.stopPropagation(); onAddTask(t); }}
+                        >
+                            {t}
+                        </Button>
+                    ))}
+                </div>
+            )}
+
         </Space>
     );
 
@@ -691,68 +804,60 @@ export default function WorkflowDefinitionEditor() {
     };
 
     // --- Traduzione JSON → Grafo ---
-    const parseWorkflowJson = (workflowJson: any) => {
-        if (!workflowJson || !workflowJson.tasks) {
-            message.warning("Il JSON del workflow non contiene task validi");
-            return { nodes: [], edges: [] };
+    // --- Traduzione JSON → Grafo ---
+    const parseWorkflowJson = (workflowJson: any, opts?: { silent?: boolean }) => {
+        if (!workflowJson || !Array.isArray(workflowJson.tasks)) {
+          if (!opts?.silent) message.warning("Il JSON del workflow non contiene task validi");
+          return { nodes: [], edges: [] };
         }
-
-        const tasks = workflowJson.tasks;
-        const nodes = tasks.map((task: any, idx: number) => ({
-            id: task.taskReferenceName || `task_${idx}`,
-            type: "default",
-            position: { x: 250 * idx, y: 100 }, // posizione base orizzontale
-            data: {
-                label: `${task.name || "Task"} (${task.type || "UNKNOWN"})`,
-                taskType: task.type,
-                referenceName: task.taskReferenceName,
-            },
+      
+        const tasks = workflowJson.tasks as any[];
+      
+        const nodes = tasks.map((task, idx) => ({
+          id: task.taskReferenceName || `task_${idx}`,
+          type: "taskNode",
+          position: { x: 220, y: 120 + idx * 140 },
+          data: {
+            label: `${task.name || "Task"} (${task.type || "UNKNOWN"})`,
+            taskType: task.type,
+            referenceName: task.taskReferenceName,
+          },
         }));
-
+      
         const edges: any[] = [];
-
-        tasks.forEach((task: any) => {
-            // Collegamenti diretti (campo "next")
-            if (Array.isArray(task.next)) {
-                task.next.forEach((nextTaskRef: string) => {
-                    edges.push({
-                        id: `${task.taskReferenceName}-${nextTaskRef}`,
-                        source: task.taskReferenceName,
-                        target: nextTaskRef,
-                    });
-                });
-            }
-
-            // Decision / Fork / Join logic
-            if (task.type === "DECISION" && task.decisionCases) {
-                Object.entries(task.decisionCases).forEach(([caseName, caseTasks]: any) => {
-                    if (Array.isArray(caseTasks)) {
-                        caseTasks.forEach((subTask: any) => {
-                            edges.push({
-                                id: `${task.taskReferenceName}-${subTask.taskReferenceName}-${caseName}`,
-                                source: task.taskReferenceName,
-                                target: subTask.taskReferenceName,
-                                label: `case: ${caseName}`,
-                            });
-                        });
-                    }
-                });
-            }
-
-            if (task.type === "FORK_JOIN" && Array.isArray(task.forkTasks)) {
-                task.forkTasks.flat().forEach((subTask: any) => {
-                    edges.push({
-                        id: `${task.taskReferenceName}-${subTask.taskReferenceName}`,
-                        source: task.taskReferenceName,
-                        target: subTask.taskReferenceName,
-                        label: "fork",
-                    });
-                });
-            }
+      
+        // 1) backbone sequenziale sempre presente
+        for (let i = 0; i < nodes.length - 1; i++) {
+          edges.push(makeEdge(nodes[i].id, nodes[i + 1].id));
+        }
+      
+        // 2) edge espliciti (next/decision/fork)
+        tasks.forEach((t) => {
+          const src = t.taskReferenceName;
+      
+          if (Array.isArray(t.next) && t.next.length) {
+            t.next.forEach((n: string) => edges.push(makeEdge(src, n)));
+          }
+      
+          if (t.type === "DECISION" && t.decisionCases) {
+            Object.values(t.decisionCases).forEach((arr: any) => {
+              (arr as any[]).forEach((st: any) =>
+                edges.push(makeEdge(src, st.taskReferenceName))
+              );
+            });
+          }
+      
+          if (t.type === "FORK_JOIN" && Array.isArray(t.forkTasks)) {
+            t.forkTasks.flat().forEach((st: any) =>
+              edges.push(makeEdge(src, st.taskReferenceName, { label: "fork" }))
+            );
+          }
         });
+      
+        return { nodes, edges: dedupeEdges(edges) };
+      };
+      
 
-        return { nodes, edges };
-    };
 
 
     return (
@@ -776,115 +881,121 @@ export default function WorkflowDefinitionEditor() {
                     </Button>
                     <Button
                         loading={isSyncing}
-                        onClick={handleManualSync}
+                        disabled={!!jsonErr && editMode === "json"}
+                        onClick={() => handleManualSync({
+                            direction: editMode === "json" ? "json->graph" : "graph->json",
+                        })}
                         type="dashed"
                         icon={<InteractionOutlined />}
                     >
                         Sync JSON ↔ Graph
                     </Button>
 
+
                 </Space>
             }
         >
             <Row gutter={16}>
                 {/* --- COL SINISTRA: Editor Grafico --- */}
-                <Col span={14}>
-                    <div
-                        style={{
-                            height: 600,
-                            border: "1px solid #eee",
-                            borderRadius: 8,
-                            position: "relative",
-                            overflow: "hidden",
-                            backgroundClip: "padding-box",
-                        }}
-                    >
-                        {/* Canvas ReactFlow */}
-                        <div
-                            style={{
-                                height: "100%",
-                                width: "100%",
-                                position: "relative",
-                                zIndex: 1,
-                                pointerEvents: editMode === "graph" ? "auto" : "none", // attivo solo in Editor Mode
-                            }}
-                        >
-                            <ReactFlow
-                                nodes={nodes}
-                                edges={styledEdges}
-                                onNodesChange={onNodesChangeSafe}
-                                onEdgesChange={onEdgesChange}
-                                onConnect={(params) =>
-                                    setEdges((eds) =>
-                                        addEdge(
-                                            {
-                                                ...params,
-                                                type: "smoothstep",
-                                                animated: true,
-                                                markerEnd: { type: MarkerType.ArrowClosed },
-                                                updatable: true,
-                                            },
-                                            eds
-                                        )
-                                    )
-                                }
-                                onEdgeUpdate={((oldEdge, newConnection) => {
-                                    setEdges((eds: Edge[]) =>
-                                        eds.map((e) =>
-                                            e.id === oldEdge.id
-                                                ? ({
-                                                    ...e,
-                                                    source: newConnection.source,
-                                                    target: newConnection.target,
-                                                } as Edge)
-                                                : e
-                                        )
-                                    );
-                                }) as OnEdgeUpdateFunc}
-                                fitView
-                                connectionMode={ConnectionMode.Loose}
-                                nodeTypes={nodeTypes}
-                                proOptions={{ hideAttribution: true }}
-                            >
-                                <MiniMap />
-                                <Controls />
-                                <Background gap={16} />
-                            </ReactFlow>
-                        </div>
+<Col span={14}>
+  <div
+    style={{
+      height: 600,
+      border: "1px solid #eee",
+      borderRadius: 8,
+      position: "relative",
+      overflow: "visible",          // <— lasciamo visibile per il drawer dockato
+      backgroundClip: "padding-box",
+      background: "#fff",
+    }}
+  >
+    {/* Bottone Palette dentro il contenitore */}
+    <Button
+      type="default"
+      size="small"
+      onClick={() => setDrawerOpen(true)}
+      icon={<BranchesOutlined />}
+      style={{ position: "absolute", top: 12, left: 12, zIndex: 10 }}
+    >
+      Palette Task
+    </Button>
 
-                        {/* Palette di task */}
-                        {editMode === "graph" && (
-                            <div
-                                style={{
-                                    position: "absolute",
-                                    bottom: 12,
-                                    left: 12,
-                                    background: "rgba(255,255,255,0.97)",
-                                    padding: "8px 12px",
-                                    borderRadius: 8,
-                                    boxShadow: "0 2px 8px rgba(0,0,0,0.15)",
-                                    zIndex: 9999,
-                                    display: "flex",
-                                    flexWrap: "wrap",
-                                    gap: 6,
-                                }}
-                            >
-                                {([...TASK_TYPES, "JOIN", "TERMINATE", "START", "END"] as TaskType[]).map((t) => (<Button
-                                    key={t}
-                                    size="small"
-                                    style={{ fontWeight: 500, cursor: "pointer" }}
-                                    onClick={(e) => {
-                                        e.stopPropagation();
-                                        onAddTask(t);
-                                    }}
-                                >
-                                    {t}
-                                </Button>
-                                ))}
-                            </div>
-                        )}
-                    </div>
-                </Col>
+    {/* Canvas ReactFlow */}
+    <div
+      style={{
+        height: "100%",
+        width: "100%",
+        position: "relative",
+        zIndex: 1,
+        pointerEvents: editMode === "graph" ? "auto" : "none",
+      }}
+    >
+      <ReactFlow
+        nodes={nodes}
+        edges={styledEdges}
+        onNodesChange={onNodesChangeSafe}
+        onEdgesChange={onEdgesChangeSafe}
+        onConnect={(params) =>
+          setEdges((eds) =>
+            dedupeEdges([
+              ...eds,
+              makeEdge(params.source as string, params.target as string),
+            ])
+          )
+        }
+        onEdgeUpdate={((oldEdge, newConn) => {
+          setEdges((eds: Edge[]) =>
+            dedupeEdges(
+              eds.map((e) =>
+                e.id === oldEdge.id
+                  ? { ...e, source: newConn.source as string, target: newConn.target as string }
+                  : e
+              )
+            )
+          );
+        }) as OnEdgeUpdateFunc}
+        fitView
+        connectionMode={ConnectionMode.Loose}
+        nodeTypes={nodeTypes}
+        proOptions={{ hideAttribution: true }}
+      >
+        <MiniMap />
+        <Controls />
+        <Background gap={16} />
+      </ReactFlow>
+    </div>
+
+    {/* Drawer dockato a SINISTRA, locale al contenitore */}
+    <Drawer
+      title="Task disponibili"
+      placement="left"
+      open={isDrawerOpen}
+      onClose={() => setDrawerOpen(false)}
+      width={280}
+      mask={false}
+      getContainer={false}
+      styles={{ body: { padding: 8 } }}
+    >
+      <Space direction="vertical" style={{ width: "100%" }}>
+        {([...TASK_TYPES, "JOIN", "TERMINATE"] as TaskType[]).map((t) => (
+          <Button
+            key={t}
+            block
+            style={{ textAlign: "left", fontWeight: 500 }}
+            onClick={() => {
+              setDrawerOpen(false);
+              onAddTask(t);
+            }}
+          >
+            {t}
+          </Button>
+        ))}
+      </Space>
+    </Drawer>
+  </div>
+</Col>
+
+
 
                 {/* --- COL DESTRA: JSON --- */}
                 <Col
@@ -898,8 +1009,19 @@ export default function WorkflowDefinitionEditor() {
                     <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
                         <Input.TextArea
                             value={jsonText}
-                            readOnly={editMode === "graph"} // ✅ ora è solo lettura ma scrollabile
-                            onChange={(e) => editMode === "json" && setJsonText(e.target.value)}
+                            readOnly={editMode === "graph"}
+                            onChange={(e) => {
+                                if (editMode === "json") {
+                                    const v = e.target.value;
+                                    setJsonText(v);
+                                    // validazione live solo per bordo rosso
+                                    try { JSON.parse(v); setJsonErr(null); } catch (_) { }
+                                }
+                            }}
+                            spellCheck={false}
+                            autoCorrect="off"
+                            autoCapitalize="off"
+                            autoComplete="off"
                             style={{
                                 flex: 1,
                                 minHeight: 550,
@@ -907,7 +1029,8 @@ export default function WorkflowDefinitionEditor() {
                                 resize: "none",
                                 padding: "10px 12px",
                                 borderRadius: 8,
-                                border: "1px solid #d9d9d9",
+                                border: jsonErr ? "1px solid #ff4d4f" : "1px solid #d9d9d9",
+                                boxShadow: jsonErr ? "0 0 0 2px rgba(255,77,79,0.2)" : "none",
                                 fontSize: 13,
                                 lineHeight: 1.5,
                                 fontFamily: "Consolas, monospace",
@@ -915,6 +1038,8 @@ export default function WorkflowDefinitionEditor() {
                                 cursor: editMode === "graph" ? "not-allowed" : "text",
                             }}
                         />
+
+
 
                         <div style={{ marginTop: 10, textAlign: "right" }}>
                             <Button type="primary" onClick={onSave} style={{ marginRight: 8 }}>
