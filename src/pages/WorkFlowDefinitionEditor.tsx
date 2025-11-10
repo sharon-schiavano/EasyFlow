@@ -68,9 +68,9 @@ export type TaskType =
     | "END";
 
 
-// ✅ Template JSON per ogni tipo di task compatibile con Conductor
+// Template JSON per ogni tipo di task compatibile con Conductor
 const TASK_TEMPLATES: Record<TaskType, any> = {
-    // 🟢 Task base
+    // Task base
     SIMPLE: {
         type: "SIMPLE",
         inputParameters: {},
@@ -223,7 +223,7 @@ export const ALL_TASK_TEMPLATES = {
     ...SYSTEM_TASK_TEMPLATES,
 };
 
-// ---- Edge helpers (stile unico + pulizia) ----
+// Edge helpers: stile e utilità comuni (dedupe, sanitize, id deterministico)
 const EDGE_STYLE = {
     type: "smoothstep" as const,
     animated: true,
@@ -232,7 +232,7 @@ const EDGE_STYLE = {
 };
 
 
-// ID deterministico: una sola edge per coppia source->target
+// crea un id di edge deterministico e applica stile/marker comuni
 const makeEdge = (source: string, target: string, extra: any = {}) => ({
     id: `e-${source}->${target}`,
     source,
@@ -241,6 +241,7 @@ const makeEdge = (source: string, target: string, extra: any = {}) => ({
     ...extra,
 });
 
+// Rimuove duplicati (stessa coppia source→target)
 const dedupeEdges = (list: any[]) => {
     const seen = new Set<string>();
     return list.filter((e) => {
@@ -251,12 +252,13 @@ const dedupeEdges = (list: any[]) => {
     });
 };
 
-
+//Scarta archi che puntano a nodi inesistenti
 const sanitizeEdges = (nodesArr: any[], edgesArr: any[]) => {
     const ids = new Set(nodesArr.map((n: any) => n.id));
     return edgesArr.filter((e: any) => ids.has(e.source) && ids.has(e.target));
 };
 
+//Default del workflow (metadati minimi compatibili Conductor)
 const WF_DEFAULT = {
     name: "",
     description: "",
@@ -308,7 +310,6 @@ export default function WorkflowDefinitionEditor() {
     const [isDrawerOpen, setDrawerOpen] = useState(false);
 
 
-    // sotto gli useState
     const firstModeChangeRef = useRef(true);
     const prevModeRef = useRef<"json" | "graph">(editMode);
     type SyncDirection = "json->graph" | "graph->json";
@@ -327,7 +328,7 @@ export default function WorkflowDefinitionEditor() {
         if (editMode === "json") {
             handleManualSync({ silent: true, direction: "graph->json" });
         }
-        // eslint-disable-next-line react-hooks/exhaustive-deps
+
     }, [editMode]);
 
 
@@ -363,6 +364,7 @@ export default function WorkflowDefinitionEditor() {
         }
     }, []);
 
+    //Ordina i nodi per esportazione in JSON (catena principale + rami residui)
     function orderTasksFromGraph(
         nodes: any[],
         edges: { source: string; target: string }[]
@@ -381,7 +383,7 @@ export default function WorkflowDefinitionEditor() {
             }
         });
 
-        // primo nodo: quello target di start oppure chi non ha incoming
+        // primo nodo
         const first =
             edges.find(e => e.source === "start" && idSet.has(e.target))?.target ||
             tasks.find(n => (incoming.get(n.id) || 0) === 0)?.id;
@@ -408,6 +410,7 @@ export default function WorkflowDefinitionEditor() {
         return ordered;
     }
 
+    //Parse JSON con reporting (line, col); rilancia l’errore per la UI
     const safeParseJson = (text: string) => {
         try {
             const obj = JSON.parse(text);
@@ -431,8 +434,7 @@ export default function WorkflowDefinitionEditor() {
         }
     };
 
-
-    // SOSTITUISCI interamente handleManualSync con questa versione
+    // Sincronizzazione bidirezionale JSON↔Graph; “json->graph” costruisce nodi/archi, “graph->json” esporta tasks ordinati.
     const handleManualSync = (
         { silent = false, direction }: { silent?: boolean; direction?: SyncDirection } = {}
     ) => {
@@ -465,14 +467,14 @@ export default function WorkflowDefinitionEditor() {
                     { id: "end", position: endPos, data: { label: "End", taskType: "END" }, type: "output" },
                 ];
 
-                // 4) bordi impliciti start→primo e ultimo→end
+                // 4) bordi impliciti start primo e ultimo end
                 const withBounds = [
                     ...(gNodes.length ? [makeEdge("start", gNodes[0].id)] : []),
                     ...gEdges,
                     ...(gNodes.length ? [makeEdge(gNodes[gNodes.length - 1].id, "end")] : []),
                 ];
 
-                // 5) pulizia + dedupe UNA SOLA VOLTA
+                // 5) pulizia + dedupe una sola volta
                 const cleaned = dedupeEdges(sanitizeEdges(baseNodes, withBounds));
 
                 flushSync(() => {
@@ -483,7 +485,7 @@ export default function WorkflowDefinitionEditor() {
                 setLastSyncedJson(jsonText);
                 if (!silent) message.success("✅ Grafo aggiornato dal JSON!");
             } else {
-                // EXPORT: Graph → JSON
+                // EXPORT: Graph JSON
                 const ordered = orderTasksFromGraph(nodes, edges);
 
                 const tasks = ordered.map((n, i) => {
@@ -514,7 +516,7 @@ export default function WorkflowDefinitionEditor() {
     useEffect(() => {
         if (editMode !== "graph" || isSyncing) return;
         handleManualSync({ silent: true, direction: "graph->json" });
-        // eslint-disable-next-line react-hooks/exhaustive-deps
+
     }, [nodes, edges]);
 
     useEffect(() => {
@@ -522,7 +524,7 @@ export default function WorkflowDefinitionEditor() {
         setEdges((eds) => sanitizeEdges(nodes, eds));
     }, [nodes]);
 
-
+    // Crea un nodo con id univoco, posizione verticale incrementale e lo collega all’ultimo nodo (o a start)
     const onAddTask = (type: TaskType) => {
         if (type === "START" || type === "END") {
             message.info("Start/End sono elementi decorativi e non si aggiungono come task.");
@@ -543,7 +545,7 @@ export default function WorkflowDefinitionEditor() {
         setNodes((prevNodes) => {
             const updatedNodes = [...prevNodes, newNode];
 
-            // 🔗 Collega automaticamente al nodo precedente (se esiste)
+            // Collega automaticamente al nodo precedente (se esiste)
             const prev = prevNodes
                 .filter((n) => n.id !== "start" && n.id !== "end")
                 .at(-1);
@@ -558,52 +560,54 @@ export default function WorkflowDefinitionEditor() {
         });
     };
 
+    // Evita la rimozione di start/end; pulizia archi collegati.
     const onDeleteNode = (id: string) => {
-        // Non permettere la rimozione di start/end
         if (id === "start" || id === "end") return;
 
         setNodes((nds) => nds.filter((n) => n.id !== id));
         setEdges((eds) => eds.filter((e) => e.source !== id && e.target !== id));
     };
 
+    //Alla rimozione di un nodo: rimuove gli archi incidenti e collega ogni predecessore a ogni successore (ponteggio) + dedupe/sanitize.
     const onNodesChangeSafe = (changes: any) => {
         const filtered = changes.filter(
             (c: any) => !(c.type === "remove" && (c.id === "start" || c.id === "end"))
-          );
+        );
 
         const removedIds: string[] = changes
             .filter((c: any) => c.type === "remove")
             .map((c: any) => c.id);
 
-            if (removedIds.length) {
-                setEdges((eds) => {
-                  let next = eds;
-            
-                  for (const rid of removedIds) {
-                    // predecessori (-> rid) e successori (rid ->)
+        if (removedIds.length) {
+            setEdges((eds) => {
+                let next = eds;
+
+                for (const rid of removedIds) {
+                    // predecessori (rid) e successori (rid)
                     const preds = next.filter(e => e.target === rid).map(e => e.source);
                     const succs = next.filter(e => e.source === rid).map(e => e.target);
-            
+
                     // rimuovi archi che toccano il nodo
                     next = next.filter(e => e.source !== rid && e.target !== rid);
-            
+
                     // ponteggia: predecessori -> successori
                     preds.forEach(p => {
-                      succs.forEach(s => {
-                        if (p !== s) next.push(makeEdge(p, s));
-                      });
+                        succs.forEach(s => {
+                            if (p !== s) next.push(makeEdge(p, s));
+                        });
                     });
-                  }
-            
-                  // pulizia finale
-                  const remainingNodes = nodes.filter(n => !removedIds.includes(n.id));
-                  return dedupeEdges(sanitizeEdges(remainingNodes, next));
-                });
-              }
-            
-              onNodesChange(filtered);
-            };
+                }
 
+                // pulizia finale
+                const remainingNodes = nodes.filter(n => !removedIds.includes(n.id));
+                return dedupeEdges(sanitizeEdges(remainingNodes, next));
+            });
+        }
+
+        onNodesChange(filtered);
+    };
+
+    //Applica le modifiche agli archi e rimuove quelli verso nodi non più presenti
     const onEdgesChangeSafe = (changes: EdgeChange[]) => {
         setEdges((eds) => sanitizeEdges(nodes, applyEdgeChanges(changes, eds)));
     };
@@ -635,7 +639,7 @@ export default function WorkflowDefinitionEditor() {
         try {
             const wf = JSON.parse(jsonText);
 
-            // 🔹 Normalizza il payload per Conductor
+            // Normalizza il payload per Conductor
             const payload = {
                 name: wf.name || "new_workflow",
                 description: wf.description || "Generated from Workflow Editor",
@@ -668,7 +672,7 @@ export default function WorkflowDefinitionEditor() {
                 maskedFields: wf.maskedFields || [],
             };
 
-            // 🔍 Validazione base prima del submit
+            // Validazione base prima del submit
             if (!payload.tasks.length) {
                 message.warning("⚠️ Nessun task nel workflow");
                 return;
@@ -678,7 +682,7 @@ export default function WorkflowDefinitionEditor() {
                 return;
             }
 
-            // 🔹 Chiamata API
+            // Chiamata API
             if (isEdit) {
                 await api.put(`/metadata/workflow`, payload);
                 message.success("Workflow aggiornato con successo");
@@ -737,8 +741,8 @@ export default function WorkflowDefinitionEditor() {
         taskNode: ({ id, data }: any) => (
             <div
                 style={{
-                    paddingBlock: "16px",            // ↑↓ area cliccabile più ampia
-                    paddingInline: "18px",           // ←→ area cliccabile più ampia
+                    paddingBlock: "16px",
+                    paddingInline: "18px",
                     borderRadius: 10,
                     background: nodeColor(data.taskType),
                     border: "1.5px solid rgba(0,0,0,0.1)",
@@ -752,14 +756,14 @@ export default function WorkflowDefinitionEditor() {
                     position: "relative",
                     cursor: "pointer",
                     transition: "none",
-                    pointerEvents: "all",            // ✅ abilita click su tutto il nodo
-                    outline: data.selected ? "2px solid #1890ff" : "none",  // ✅ evidenzia se selezionato
+                    pointerEvents: "all",
+                    outline: data.selected ? "2px solid #1890ff" : "none",
                 }}
 
             >
                 <Handle type="target" position={Position.Left} />
 
-                {/* ✅ Icona + label inline */}
+                {/* Icona + label inline */}
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                     <div style={{ fontSize: 18 }}>
                         {typeIcons[data.taskType as TaskType] || <CodeOutlined />}
@@ -769,7 +773,7 @@ export default function WorkflowDefinitionEditor() {
                     </span>
                 </div>
 
-                {/* ❌ X per eliminare il nodo */}
+                {/* X per eliminare il nodo */}
                 <div
                     onPointerDown={(e) => e.stopPropagation()} // 👈 blocca drag/select
                     onClick={(e) => {
@@ -803,61 +807,59 @@ export default function WorkflowDefinitionEditor() {
         ),
     };
 
-    // --- Traduzione JSON → Grafo ---
-    // --- Traduzione JSON → Grafo ---
+    // Traduzione JSON Grafo
+    //costruzione del grafo a partire dal workflow JSON (backbone + decision/fork)
     const parseWorkflowJson = (workflowJson: any, opts?: { silent?: boolean }) => {
         if (!workflowJson || !Array.isArray(workflowJson.tasks)) {
-          if (!opts?.silent) message.warning("Il JSON del workflow non contiene task validi");
-          return { nodes: [], edges: [] };
+            if (!opts?.silent) message.warning("Il JSON del workflow non contiene task validi");
+            return { nodes: [], edges: [] };
         }
-      
+
         const tasks = workflowJson.tasks as any[];
-      
+
         const nodes = tasks.map((task, idx) => ({
-          id: task.taskReferenceName || `task_${idx}`,
-          type: "taskNode",
-          position: { x: 220, y: 120 + idx * 140 },
-          data: {
-            label: `${task.name || "Task"} (${task.type || "UNKNOWN"})`,
-            taskType: task.type,
-            referenceName: task.taskReferenceName,
-          },
+            id: task.taskReferenceName || `task_${idx}`,
+            type: "taskNode",
+            position: { x: 220, y: 120 + idx * 140 },
+            data: {
+                label: `${task.name || "Task"} (${task.type || "UNKNOWN"})`,
+                taskType: task.type,
+                referenceName: task.taskReferenceName,
+            },
         }));
-      
+
         const edges: any[] = [];
-      
+
         // 1) backbone sequenziale sempre presente
         for (let i = 0; i < nodes.length - 1; i++) {
-          edges.push(makeEdge(nodes[i].id, nodes[i + 1].id));
+            edges.push(makeEdge(nodes[i].id, nodes[i + 1].id));
         }
-      
+
         // 2) edge espliciti (next/decision/fork)
         tasks.forEach((t) => {
-          const src = t.taskReferenceName;
-      
-          if (Array.isArray(t.next) && t.next.length) {
-            t.next.forEach((n: string) => edges.push(makeEdge(src, n)));
-          }
-      
-          if (t.type === "DECISION" && t.decisionCases) {
-            Object.values(t.decisionCases).forEach((arr: any) => {
-              (arr as any[]).forEach((st: any) =>
-                edges.push(makeEdge(src, st.taskReferenceName))
-              );
-            });
-          }
-      
-          if (t.type === "FORK_JOIN" && Array.isArray(t.forkTasks)) {
-            t.forkTasks.flat().forEach((st: any) =>
-              edges.push(makeEdge(src, st.taskReferenceName, { label: "fork" }))
-            );
-          }
-        });
-      
-        return { nodes, edges: dedupeEdges(edges) };
-      };
-      
+            const src = t.taskReferenceName;
 
+            if (Array.isArray(t.next) && t.next.length) {
+                t.next.forEach((n: string) => edges.push(makeEdge(src, n)));
+            }
+
+            if (t.type === "DECISION" && t.decisionCases) {
+                Object.values(t.decisionCases).forEach((arr: any) => {
+                    (arr as any[]).forEach((st: any) =>
+                        edges.push(makeEdge(src, st.taskReferenceName))
+                    );
+                });
+            }
+
+            if (t.type === "FORK_JOIN" && Array.isArray(t.forkTasks)) {
+                t.forkTasks.flat().forEach((st: any) =>
+                    edges.push(makeEdge(src, st.taskReferenceName, { label: "fork" }))
+                );
+            }
+        });
+
+        return { nodes, edges: dedupeEdges(edges) };
+    };
 
 
     return (
@@ -897,103 +899,103 @@ export default function WorkflowDefinitionEditor() {
         >
             <Row gutter={16}>
                 {/* --- COL SINISTRA: Editor Grafico --- */}
-<Col span={14}>
-  <div
-    style={{
-      height: 600,
-      border: "1px solid #eee",
-      borderRadius: 8,
-      position: "relative",
-      overflow: "visible",          // <— lasciamo visibile per il drawer dockato
-      backgroundClip: "padding-box",
-      background: "#fff",
-    }}
-  >
-    {/* Bottone Palette dentro il contenitore */}
-    <Button
-      type="default"
-      size="small"
-      onClick={() => setDrawerOpen(true)}
-      icon={<BranchesOutlined />}
-      style={{ position: "absolute", top: 12, left: 12, zIndex: 10 }}
-    >
-      Palette Task
-    </Button>
+                <Col span={14}>
+                    <div
+                        style={{
+                            height: 600,
+                            border: "1px solid #eee",
+                            borderRadius: 8,
+                            position: "relative",
+                            overflow: "visible",
+                            backgroundClip: "padding-box",
+                            background: "#fff",
+                        }}
+                    >
+                        {/* Bottone Palette dentro il contenitore */}
+                        <Button
+                            type="default"
+                            size="small"
+                            onClick={() => setDrawerOpen(true)}
+                            icon={<BranchesOutlined />}
+                            style={{ position: "absolute", top: 12, left: 12, zIndex: 10 }}
+                        >
+                            Palette Task
+                        </Button>
 
-    {/* Canvas ReactFlow */}
-    <div
-      style={{
-        height: "100%",
-        width: "100%",
-        position: "relative",
-        zIndex: 1,
-        pointerEvents: editMode === "graph" ? "auto" : "none",
-      }}
-    >
-      <ReactFlow
-        nodes={nodes}
-        edges={styledEdges}
-        onNodesChange={onNodesChangeSafe}
-        onEdgesChange={onEdgesChangeSafe}
-        onConnect={(params) =>
-          setEdges((eds) =>
-            dedupeEdges([
-              ...eds,
-              makeEdge(params.source as string, params.target as string),
-            ])
-          )
-        }
-        onEdgeUpdate={((oldEdge, newConn) => {
-          setEdges((eds: Edge[]) =>
-            dedupeEdges(
-              eds.map((e) =>
-                e.id === oldEdge.id
-                  ? { ...e, source: newConn.source as string, target: newConn.target as string }
-                  : e
-              )
-            )
-          );
-        }) as OnEdgeUpdateFunc}
-        fitView
-        connectionMode={ConnectionMode.Loose}
-        nodeTypes={nodeTypes}
-        proOptions={{ hideAttribution: true }}
-      >
-        <MiniMap />
-        <Controls />
-        <Background gap={16} />
-      </ReactFlow>
-    </div>
+                        {/* Canvas ReactFlow */}
+                        <div
+                            style={{
+                                height: "100%",
+                                width: "100%",
+                                position: "relative",
+                                zIndex: 1,
+                                pointerEvents: editMode === "graph" ? "auto" : "none",
+                            }}
+                        >
+                            <ReactFlow
+                                nodes={nodes}
+                                edges={styledEdges}
+                                onNodesChange={onNodesChangeSafe}
+                                onEdgesChange={onEdgesChangeSafe}
+                                onConnect={(params) =>
+                                    setEdges((eds) =>
+                                        dedupeEdges([
+                                            ...eds,
+                                            makeEdge(params.source as string, params.target as string),
+                                        ])
+                                    )
+                                }
+                                onEdgeUpdate={((oldEdge, newConn) => {
+                                    setEdges((eds: Edge[]) =>
+                                        dedupeEdges(
+                                            eds.map((e) =>
+                                                e.id === oldEdge.id
+                                                    ? { ...e, source: newConn.source as string, target: newConn.target as string }
+                                                    : e
+                                            )
+                                        )
+                                    );
+                                }) as OnEdgeUpdateFunc}
+                                fitView
+                                connectionMode={ConnectionMode.Loose}
+                                nodeTypes={nodeTypes}
+                                proOptions={{ hideAttribution: true }}
+                            >
+                                <MiniMap />
+                                <Controls />
+                                <Background gap={16} />
+                            </ReactFlow>
+                        </div>
 
-    {/* Drawer dockato a SINISTRA, locale al contenitore */}
-    <Drawer
-      title="Task disponibili"
-      placement="left"
-      open={isDrawerOpen}
-      onClose={() => setDrawerOpen(false)}
-      width={280}
-      mask={false}
-      getContainer={false}
-      styles={{ body: { padding: 8 } }}
-    >
-      <Space direction="vertical" style={{ width: "100%" }}>
-        {([...TASK_TYPES, "JOIN", "TERMINATE"] as TaskType[]).map((t) => (
-          <Button
-            key={t}
-            block
-            style={{ textAlign: "left", fontWeight: 500 }}
-            onClick={() => {
-              setDrawerOpen(false);
-              onAddTask(t);
-            }}
-          >
-            {t}
-          </Button>
-        ))}
-      </Space>
-    </Drawer>
-  </div>
-</Col>
+                        {/* Drawer dockato a SINISTRA, locale al contenitore, DA SPOSTARE */}
+                        <Drawer
+                            title="Task disponibili"
+                            placement="left"
+                            open={isDrawerOpen}
+                            onClose={() => setDrawerOpen(false)}
+                            width={280}
+                            mask={false}
+                            getContainer={false}
+                            styles={{ body: { padding: 8 } }}
+                        >
+                            <Space direction="vertical" style={{ width: "100%" }}>
+                                {([...TASK_TYPES, "JOIN", "TERMINATE"] as TaskType[]).map((t) => (
+                                    <Button
+                                        key={t}
+                                        block
+                                        style={{ textAlign: "left", fontWeight: 500 }}
+                                        onClick={() => {
+                                            setDrawerOpen(false);
+                                            onAddTask(t);
+                                        }}
+                                    >
+                                        {t}
+                                    </Button>
+                                ))}
+                            </Space>
+                        </Drawer>
+                    </div>
+                </Col>
 
 
 
