@@ -21,24 +21,17 @@ E' dove il frontend viene connesso al backend Conductor.
 import { Refine, useGo } from "@refinedev/core";
 import type { IResourceItem, DataProvider, HttpError } from "@refinedev/core";
 import { useTable, useSelect } from "@refinedev/antd";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import routerBindings from "@refinedev/react-router-v6";
 
 
 import { ThemedLayoutV2, notificationProvider } from "@refinedev/antd";
-import { BrowserRouter, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
-import ReactFlow, {
-  MiniMap,
-  Controls,
-  Background,
-  addEdge,
-  useEdgesState,
-  useNodesState,
-} from "reactflow";
+import { BrowserRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import "reactflow/dist/style.css";
 import {
   Typography, Form, Select, Input, DatePicker,
-  InputNumber, Button, Tabs, Table, Tag, Space, Card, Row, Col, message, List,
+  InputNumber, Button, Tabs, Table, Tag, Space, Card, Row, Col,Modal,
+  message,
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { api } from "./lib/api";
@@ -60,8 +53,9 @@ import EventHandlerList from "./pages/EventHandlerList";
 import EventHandlerEditor from "./pages/EventHandlerEditor";
 import EventHandlerDiff from "./pages/EventHandlerDiff";      // schermata intermedia in modalità review
 import WorkflowbenchPage from "./pages/WorkflowWorkbench";
-import ExecutionDetail from "./pages/ExecutionDetail";
+import WorkflowExecutionDetail from "./pages/WorkflowExecutionDetail";
 import TaskExecutionDetail from "./pages/TaskExecutionDetail";
+import React from "react";
 
 
 
@@ -160,7 +154,7 @@ export const q01OrchProvider: DataProvider = {
   // Refine passa a GetList() il nome della risorsa (es. "execution"), filtri, paginazione e ordinamenti
   // il provider sceglie quale endpoint conductor chiamare in base alla risorsa
 
-  async getList({ resource, pagination, sorters, filters, meta }) {
+  async getList({ resource, pagination, sorters, filters }) {
     const start = ((pagination?.current || 1) - 1) * (pagination?.pageSize || 15);
     const size = pagination?.pageSize || 15;
 
@@ -193,52 +187,53 @@ export const q01OrchProvider: DataProvider = {
 
     // Traduce i filtri di Refine in una query compatibile con Conductor (Lucene syntax che trovi in conductor)
     // Costruisce dinamicamente un query, esempio: "workflowType = \"Q01_API_TEST\" AND status = \"COMPLETED\""
-    // hiama l’endpoint /tasks/search
+    // hiama l’endpoint /workflow/search
     // Restituisce risultati formattati per la tabella Executions
 
-    if (resource === "executions") {
-      // mappa filters -> query Conductor
-      const name = pickFilter(filters, "name") as string | undefined;
-      const id = pickFilter(filters, "workflowId") as string | undefined;
-      const status = pickFilter(filters, "status") as ExecutionStatus | undefined;
-      const startFrom = pickFilter(filters, "startFrom") as string | undefined;
-      const startTo = pickFilter(filters, "startTo") as string | undefined;
-      const lucene = pickFilter(filters, "lucene") as string | undefined;
-      const correlationId = pickFilter(filters, "correlationId") as string | undefined;
+   
+if (resource === "executions") {
+  // mappa filters -> query Conductor
+  const name = pickFilter(filters, "name") as string | undefined;
+  const id = pickFilter(filters, "workflowId") as string | undefined;
+  const status = pickFilter(filters, "status") as ExecutionStatus | undefined;
+  const startFrom = pickFilter(filters, "startFrom") as string | undefined;
+  const startTo = pickFilter(filters, "startTo") as string | undefined;
+  const lucene = pickFilter(filters, "lucene") as string | undefined;
+  const correlationId = pickFilter(filters, "correlationId") as string | undefined;
 
+  const clauses: string[] = [];
+  if (name) clauses.push(`workflowType = "${name}"`);
+  if (status) clauses.push(`status = "${status}"`);
+  if (id) clauses.push(`workflowId = "${id}"`);
+  if (startFrom) clauses.push(`startTime > ${toMs(startFrom)}`);
+  if (startTo) clauses.push(`startTime < ${toMs(startTo)}`);
+  if (correlationId) clauses.push(`correlationId = "${correlationId}"`);
 
+  const params: any = { 
+    start, 
+    size, 
+    freeText: lucene || "" 
+  };
+  if (clauses.length) params.query = clauses.join(" AND ");
+  if (sort) params.sort = sort;
 
-      const clauses: string[] = [];
-      if (name) clauses.push(`workflowType = "${name}"`);
-      if (status) clauses.push(`status = "${status}"`);
-      if (id) clauses.push(`workflowId = "${id}"`);
-      if (startFrom) clauses.push(`startTime > ${toMs(startFrom)}`);
-      if (startTo) clauses.push(`startTime < ${toMs(startTo)}`);
-      if (correlationId) clauses.push(`correlationId = "${correlationId}"`);
+  //workflow/search invece di /tasks/search
+  const { data } = await api.get("/workflow/search", { params });
 
+  const results = (data?.results || []) as any[];
+  const total = Number(data?.totalHits ?? results.length);
 
-      const body: any = { start, size, freeText: lucene || "", query: clauses.join(" AND ") || undefined };
-      if (sort) body.sort = sort;
+  const mapped: WorkflowExecutionRow[] = results.map((r: any, i: number) => ({
+    id: `${start + i}-${r.workflowId}`,
+    workflowId: r.workflowId,
+    workflowType: r.workflowType,
+    startTime: new Date(r.startTime).toISOString(),
+    endTime: r.endTime ? new Date(r.endTime).toISOString() : undefined,
+    status: r.status,
+  }));
 
-      const params: any = { start, size, freeText: lucene || "" };
-      if (clauses.length) params.query = clauses.join(" AND ");
-      if (sort) params.sort = sort;
-      const { data } = await api.get("/tasks/search", { params });
-
-      const results = (data?.results || []) as any[];
-      const total = Number(data?.totalHits ?? results.length);
-
-      const mapped: WorkflowExecutionRow[] = results.map((r: any, i: number) => ({
-        id: `${start + i}-${r.workflowId}`,
-        workflowId: r.workflowId,
-        workflowType: r.workflowType,
-        startTime: new Date(r.startTime).toISOString(),
-        endTime: r.endTime ? new Date(r.endTime).toISOString() : undefined,
-        status: r.status,
-      }));
-
-      return { data: mapped, total } as any;
-    }
+  return { data: mapped, total } as any;
+}
 
     // ricerva le esecuzioni dei singoli task
     // usa POST /task/search con filtri Refine tradotti in formato conductor
@@ -272,7 +267,7 @@ export const q01OrchProvider: DataProvider = {
       let data;
     
       try {
-        // ✅ tenta POST (per Orkes Cloud)
+        // tenta POST (per Orkes Cloud)
         const res = await api.post("/tasks/search", {
           query: clauses.join(" AND ") || "*",
           start,
@@ -282,7 +277,7 @@ export const q01OrchProvider: DataProvider = {
         data = res.data;
         if (!data?.results?.length) throw new Error("empty"); // forza fallback se vuoto
       } catch (err) {
-        // ✅ fallback automatico per la tua versione locale
+        // fallback automatico per versione locale
         const res = await api.get("/tasks/search", { params });
         data = res.data;
       }
@@ -442,7 +437,7 @@ export const q01OrchProvider: DataProvider = {
   // Metodo di escape hatch (fallback universale).
   // Permette di eseguire qualsiasi richiesta Axios direttamente dal provider, senza dover creare un file API separato
 
-  custom: async ({ url, method, filters, payload, query, headers }) => {
+  custom: async ({ url, method, payload, query, headers }) => {
     const { data } = await api.request({
       url,
       method,
@@ -479,30 +474,49 @@ const StatusTag: React.FC<{ status: ExecutionStatus }> = ({ status }) => {
 
 
 //esecuzioni registrate
+// Sostituisci il componente WorkflowsTab esistente in src/ConductorRefineModule.tsx
+
 const WorkflowsTab: React.FC = () => {
   const { show } = useNavigation();
-  //hook refine che collega la tabella ui al dataprovider - chiama getList, ordina per data e sincronizza filtri e paginazione
-  const { tableProps, setFilters, setSorter } = useTable<WorkflowExecutionRow, HttpError>({
+  
+  const { tableProps, setFilters, tableQueryResult } = useTable<WorkflowExecutionRow, HttpError>({
     resource: "executions",
     initialSorter: [{ field: "startTime", order: "desc" }],
     syncWithLocation: true,
   });
 
-  // hook che crea le props per un Select
-  // popola workflow name con tutti i workflow registrati
   const { selectProps: workflowNameSelectProps } = useSelect<{ id: string; name: string }>({
-    resource: "metadata-workflows",      // il provider getList che hai già
+    resource: "metadata-workflows",
     optionLabel: "name",
     optionValue: "name",
-    onSearch: (value) => [
-      { field: "q", operator: "contains", value },      // passa il filtro al provider
-    ],
+    onSearch: (value) => [{ field: "q", operator: "contains", value }],
     debounce: 300,
   });
 
-
   const [form] = Form.useForm();
-  // converte i valori del form attraverso il provider in query lucene per /task/search
+
+  const handleTerminate = (workflowId: string) => {
+    Modal.confirm({
+      title: "Terminate Workflow",
+      content: `Are you sure you want to terminate workflow ${workflowId}?`,
+      okText: "Terminate",
+      okType: "danger",
+      cancelText: "Cancel",
+      onOk: async () => {
+        try {
+          await api.delete(`/workflow/${workflowId}`, {
+            params: { reason: "Manually terminated via EasyFlow UI" }
+          });
+          message.success("Workflow terminated successfully");
+          tableQueryResult?.refetch();
+        } catch (err: any) {
+          console.error(err);
+          message.error("Failed to terminate workflow");
+        }
+      },
+    });
+  };
+
   const applySearch = () => {
     const v = form.getFieldsValue();
     setFilters([
@@ -514,11 +528,17 @@ const WorkflowsTab: React.FC = () => {
       { field: "lucene", operator: "contains", value: v.lucene },
     ], "replace");
   };
-
+  
   const columns: ColumnsType<WorkflowExecutionRow> = useMemo(() => ([
-    { title: "startTime", dataIndex: "startTime", sorter: true, render: (v: string) => dayjs(v).format("YYYY-MM-DD HH:mm:ss"), width: 220 },
+    { 
+      title: "Start Time", 
+      dataIndex: "startTime", 
+      sorter: true, 
+      render: (v: string) => dayjs(v).format("YYYY-MM-DD HH:mm:ss"), 
+      width: 180 
+    },
     {
-      title: "workflowId",
+      title: "Workflow ID",
       dataIndex: "workflowId",
       ellipsis: true,
       render: (id: string) => (
@@ -530,13 +550,51 @@ const WorkflowsTab: React.FC = () => {
         </Typography.Link>
       ),
     },
+    { title: "Type", dataIndex: "workflowType", width: 200 },
+    { 
+      title: "End Time", 
+      dataIndex: "endTime", 
+      sorter: true, 
+      render: (v?: string) => v ? dayjs(v).format("YYYY-MM-DD HH:mm:ss") : "-", 
+      width: 180 
+    },
+    { 
+      title: "Status", 
+      dataIndex: "status", 
+      width: 120, 
+      render: (s: ExecutionStatus) => <StatusTag status={s} /> 
+    },
+    {
+      title: "Actions",
+      key: "actions",
+      width: 120,
+      // Renderizziamo SEMPRE il bottone, ma gestiamo la proprietà 'disabled'
+      render: (_, record) => {
+        const isTerminable = ["RUNNING", "PAUSED", "IN_PROGRESS"].includes(record.status);
+        
+        return (
+          <Button 
+            type="link" 
+            danger 
+            size="small"
+            disabled={!isTerminable} //disabilitato se non è running
+            style={{ fontWeight: "bold", padding: 0 }}
+            onClick={(e) => {
+              // stopPropagation per evitare che il click apra il dettaglio della riga
+              e.stopPropagation();
+              if (isTerminable) {
+                handleTerminate(record.workflowId);
+              }
+            }}
+          >
+            TERMINATE
+          </Button>
+        );
+      }
+    }
+  ]), [tableQueryResult]);
 
-    { title: "workflowType", dataIndex: "workflowType", width: 220 },
-    { title: "endTime", dataIndex: "endTime", sorter: true, render: (v?: string) => v ? dayjs(v).format("YYYY-MM-DD HH:mm:ss") : "-", width: 220 },
-    { title: "status", dataIndex: "status", width: 140, render: (s: ExecutionStatus) => <StatusTag status={s} /> },
-  ]), []);
-
-  return ( //pagina Executions (workflowname, id, status... componente grafica card)
+  return (
     <>
       <Card style={{ marginBottom: 16 }}>
         <Form form={form} layout="vertical">
@@ -558,8 +616,7 @@ const WorkflowsTab: React.FC = () => {
                 />
               </Form.Item>
             </Col>
-            <Col xs={24} sm={12} md={12} lg={6} />
-
+            
             <Col xs={24} sm={12} md={12} lg={6}>
               <Form.Item label="Start Time - From" name="startFrom">
                 <DatePicker showTime style={{ width: "100%" }} />
@@ -592,11 +649,17 @@ const WorkflowsTab: React.FC = () => {
       </Card>
 
       <Card>
-        <Table {...tableProps} columns={columns} rowKey={(r) => r.id} bordered size="middle" />
+        <Table 
+          {...tableProps} 
+          columns={columns} 
+          rowKey={(r) => r.id} 
+          bordered 
+          size="middle"
+          scroll={{ x: true }} 
+        />
       </Card>
     </>
   );
-
 };
 
 // tabella che mostra le esecuzioni dei singoli task (bisogna rendere id dei task linkabili verso la pagina xdexwdxqwexfqwef)
@@ -740,46 +803,138 @@ const TasksTab: React.FC = () => {
 
 const DefinitionsWorkflowsTab: React.FC = () => {
   const navigate = useNavigate();
-  // useTable -> dataProvider -> /metadata/workflow
-  const { tableProps, setFilters } = useTable<WorkflowDefRow, HttpError>({
+  const { tableProps, setFilters, tableQueryResult } = useTable<WorkflowDefRow, HttpError>({
     resource: "workflow-definitions",
-    initialSorter: [{ field: "createTime", order: "desc" }],  //ordina i workflow
+    initialSorter: [{ field: "createTime", order: "desc" }],
     syncWithLocation: true,
   });
+  
   const [form] = Form.useForm();
+  const [deleteLoading, setDeleteLoading] = React.useState<string | null>(null);
+
   const applySearch = () => {
     const v = form.getFieldsValue();
     setFilters([{ field: "q", operator: "contains", value: v.q }], "replace");
   };
 
-const columns: ColumnsType<WorkflowDefRow> = [
-  {
-    title: "Name",
-    dataIndex: "name",
-    width: 260,
-    render: (text: string, record: WorkflowDefRow) => (
-      <Typography.Link
-        onClick={() =>
-          navigate(`/definitions/show/${encodeURIComponent(record.name)}`)
-        }
-      >
-        {text}
-      </Typography.Link>
-    ),
-  },
-  { title: "Description", dataIndex: "description", ellipsis: true },
-  { title: "Latest Version", dataIndex: "latestVersion", width: 140, sorter: true },
-  { title: "Owner Email", dataIndex: "ownerEmail", width: 220, ellipsis: true },
-  {
-    title: "Created",
-    dataIndex: "createTime",
-    width: 200,
-    sorter: true,
-    render: (v?: string | number) =>
-      v ? new Date(Number(v)).toLocaleString() : "-",
-  },
-];
+  const handleDelete = async (workflowName: string, version?: number) => {
+    Modal.confirm({
+      title: "Delete Workflow Definition",
+      content: (
+        <div>
+          <p>{version 
+            ? `Are you sure you want to delete "${workflowName}" version ${version}?`
+            : `Are you sure you want to delete ALL versions of "${workflowName}"?`}</p>
+          <p style={{ color: '#ff4d4f', fontSize: '12px', marginTop: '8px' }}>
+            ⚠️ Running executions will be terminated. Completed executions will remain in history.
+          </p>
+        </div>
+      ),
+      okText: "Delete",
+      okType: "danger",
+      cancelText: "Cancel",
+      onOk: async () => {
+        setDeleteLoading(workflowName);
+        try {
+          // 1. Cerca tutte le esecuzioni RUNNING del workflow
+          const { data: searchResults } = await api.get("/workflow/search", {
+            params: {
+              query: `workflowType = "${workflowName}" AND status = "RUNNING"`,
+              size: 100,
+              start: 0
+            }
+          });
 
+          const runningExecutions = searchResults?.results || [];
+          
+          // 2. Termina tutte le esecuzioni in corso
+          const terminatePromises = runningExecutions.map((exec: any) =>
+            api.delete(`/workflow/${exec.workflowId}`, {
+              params: { reason: `Workflow definition "${workflowName}" deleted` }
+            }).catch((err) => {
+              console.warn(`Failed to terminate execution ${exec.workflowId}:`, err);
+            })
+          );
+
+          await Promise.all(terminatePromises);
+
+          if (runningExecutions.length > 0) {
+            message.info(`Terminated ${runningExecutions.length} running execution(s)`);
+          }
+
+          // 3. Cancella la definizione del workflow
+          if (version) {
+            await api.delete(`/metadata/workflow/${encodeURIComponent(workflowName)}/${version}`);
+            message.success(`Workflow "${workflowName}" v${version} deleted successfully`);
+          } else {
+            const { data } = await api.get(`/metadata/workflow/${encodeURIComponent(workflowName)}`);
+            if (data?.version) {
+              await api.delete(`/metadata/workflow/${encodeURIComponent(workflowName)}/${data.version}`);
+              message.success(`Workflow "${workflowName}" deleted successfully`);
+            }
+          }
+
+          tableQueryResult?.refetch?.();
+        } catch (err: any) {
+          const errorMsg = err.response?.data?.message || err.message || "Failed to delete workflow";
+          message.error(errorMsg);
+          console.error("Delete error:", err);
+        } finally {
+          setDeleteLoading(null);
+        }
+      },
+    });
+  };
+
+  const columns: ColumnsType<WorkflowDefRow> = [
+    {
+      title: "Name",
+      dataIndex: "name",
+      width: 260,
+      render: (text: string, record: WorkflowDefRow) => (
+        <Typography.Link
+          onClick={() =>
+            navigate(`/definitions/show/${encodeURIComponent(record.name)}`)
+          }
+        >
+          {text}
+        </Typography.Link>
+      ),
+    },
+    { title: "Description", dataIndex: "description",  width: 220, ellipsis: false },
+    { title: "Latest Version", dataIndex: "latestVersion", width: 50, sorter: true },
+    { title: "Owner Email", dataIndex: "ownerEmail", width: 220, ellipsis: true },
+    {
+      title: "Created",
+      dataIndex: "createTime",
+      width: 200,
+      sorter: true,
+      render: (v?: string | number) =>
+        v ? new Date(Number(v)).toLocaleString() : "-",
+    },
+    {
+      title: "Actions",
+      key: "actions",
+      width: 120,
+      fixed: "right",
+      render: (_, record: WorkflowDefRow) => (
+        <Space>
+          <Button
+            type="link"
+            danger
+            size="small"
+            loading={deleteLoading === record.name}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleDelete(record.name, record.latestVersion);
+            }}
+          >
+            Delete
+          </Button>
+        </Space>
+      ),
+    },
+  ];
 
   return (
     <>
@@ -788,8 +943,7 @@ const columns: ColumnsType<WorkflowDefRow> = [
         extra={
           <Button
             type="primary"
-            onClick={() => navigate("/definitions/new")}    //porta alla pagina /definitions/new che monta il componente workflowDefinitionEditor.tsx 
-          // avvia la creazione di un nuovo workflow
+            onClick={() => navigate("/definitions/new")}
           >
             + New Workflow Definition
           </Button>
@@ -953,10 +1107,10 @@ const SiderTitle: React.FC = () => (
 
 export default function ConductorRefineModule() {
   const resources: IResourceItem[] = [
-    { name: "executions", list: ExecutionsPage, show: ExecutionDetail, meta: { label: "Executions" } }, 
+    { name: "executions", list: ExecutionsPage, show: WorkflowExecutionDetail, meta: { label: "Executions" } }, 
     { name: "definitions", list: DefinitionsPage, meta: { label: "Definitions" } },
     { name: "task-queues", list: TaskQueuesPage, meta: { label: "Task Queues" } },
-    { name: "workbench", list: WorkflowbenchPage, meta: { label: "Workflowbench" } },
+    { name: "workbench", list: WorkflowbenchPage, meta: { label: "Workbench" } },
     { name: "metadata-workflows" }, // risorsa tecnica per autocomplete
   ];
 
@@ -986,8 +1140,8 @@ export default function ConductorRefineModule() {
             <Route path="/definitions/events/new" element={<EventHandlerEditor />} />
             <Route path="/definitions/events/edit/:name" element={<EventHandlerEditor />} />
             <Route path="/definitions/events/review" element={<EventHandlerDiff />} />
-            <Route path="/executions/:workflowId" element={<ExecutionDetail />} />
-            <Route path="/executions/show/:workflowId" element={<ExecutionDetail />} />
+            <Route path="/executions/:workflowId" element={<WorkflowExecutionDetail/>} />
+            <Route path="/executions/show/:workflowId" element={<WorkflowExecutionDetail/>} />
             <Route path="/definitions/show/:name" element={<WorkFlowDefinitionEditor />} />
             <Route path="/executions/task/:taskId" element={<TaskExecutionDetail />} />
 

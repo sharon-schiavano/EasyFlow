@@ -30,7 +30,7 @@ const TaskDefinitionDiff: React.FC = () => {
     ownerEmail: data.ownerEmail || "system@local",
   });
 
-  // 💾 Salvataggio con distinzione tra create/edit
+  // Salvataggio con distinzione tra create/edit
   const handleConfirmSave = async () => {
     try {
       const parsed = JSON.parse(newDef);
@@ -44,7 +44,7 @@ const TaskDefinitionDiff: React.FC = () => {
       console.log("📤 Saving task to Conductor:", normalized);
 
       if (isEditMode) {
-        // 🔁 Modalità modifica: prova update
+        // Modalità modifica: prova update
         try {
           await api.post(`/metadata/taskdefs`, [normalized]);
           message.success(" Task aggiornato su Conductor!");

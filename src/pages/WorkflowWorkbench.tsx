@@ -11,16 +11,17 @@ import { api } from "../lib/api"; // tua istanza Axios centrale
 import { useNavigation } from "@refinedev/core";
 import { v4 as uuidv4 } from "uuid";
 
-const { Title, Text, Link } = Typography;
+const { Text } = Typography;
 
 const WorkflowWorkbench: React.FC = () => {
     const [form] = Form.useForm();
-    const [workflows, setWorkflows] = useState<{ id: string; name: string }[]>([]);
+    const [workflows, setWorkflows] = useState<{ id: string; name: string; latestVersion: number }[]>([]);
     const [runHistory, setRunHistory] = useState<
         { id: string; name: string; status: string; startTime: string }[]
     >([]);
     const [selectedRun, setSelectedRun] = useState<any>(null);
-    const { show } = useNavigation(); // refine navigation helper
+    const [, setSelectedWorkflow] = useState<string | null>(null);
+    const { show } = useNavigation();
 
     // ------------------------------------------------------------
     // FETCH dei workflow registrati (per il menu a tendina)
@@ -28,10 +29,23 @@ const WorkflowWorkbench: React.FC = () => {
     const fetchWorkflows = async () => {
         try {
             const res = await api.get("/metadata/workflow");
-            const list = Array.isArray(res.data)
-                ? [...new Set(res.data.map((w: any) => w.name))].map((n) => ({ id: n, name: n }))
-                : [];
-            setWorkflows(list);
+            if (Array.isArray(res.data)) {
+                // Raggruppa per nome e trova la versione più alta per ogni workflow
+                const workflowMap = new Map<string, number>();
+                res.data.forEach((w: any) => {
+                    const currentMax = workflowMap.get(w.name) || 0;
+                    if (w.version > currentMax) {
+                        workflowMap.set(w.name, w.version);
+                    }
+                });
+                
+                const list = Array.from(workflowMap.entries()).map(([name, latestVersion]) => ({
+                    id: name,
+                    name,
+                    latestVersion
+                }));
+                setWorkflows(list);
+            }
         } catch (err) {
             console.error(err);
             message.error("Errore nel caricamento dei workflow registrati");
@@ -79,18 +93,36 @@ const WorkflowWorkbench: React.FC = () => {
             }
 
             const input = parseJsonSafe(values.inputJson);
-            const taskToDomain = values.taskToDomain ? parseJsonSafe(values.taskToDomain) : {};
             const correlationId = values.correlationId;
+            
+            // Se non è specificata una versione, usa l'ultima disponibile
+            let version = values.version;
+            if (!version || version === "") {
+                const workflow = workflows.find(w => w.name === name);
+                version = workflow?.latestVersion;
+            }
 
-            const payload = {
-                name,
-                version: values.version || 1,
-                input,
-                correlationId,
-                taskToDomain,
-            };
+            // Costruisci l'URL con i query params per correlationId e version
+            let url = `/workflow/${name}`;
+            const params = new URLSearchParams();
+            
+            if (correlationId) {
+                params.append("correlationId", correlationId);
+            }
+            if (version) {
+                params.append("version", version.toString());
+            }
+            
+            if (params.toString()) {
+                url += `?${params.toString()}`;
+            }
 
-            const { data } = await api.post(`/workflow/${name}`, payload);
+            // Il body della POST è direttamente l'input object
+            const { data } = await api.post(url, input, {
+                headers: {
+                    'Content-Type': 'application/json'
+                }
+            });
 
             // data = workflowId restituito da Conductor
             const run = {
@@ -101,11 +133,10 @@ const WorkflowWorkbench: React.FC = () => {
             };
 
             setRunHistory((prev) => [run, ...prev]);
-            message.success(`Workflow "${name}" avviato`);
-            go({ to: `/executions/${data}` });
+            message.success(`Workflow "${name}" avviato con ID: ${data}`);
         } catch (err: any) {
             console.error(err);
-            message.error("Errore nell'avvio del workflow");
+            message.error(`Errore nell'avvio del workflow: ${err.response?.data?.message || err.message}`);
         }
     };
 
@@ -116,6 +147,11 @@ const WorkflowWorkbench: React.FC = () => {
         try {
             const { data } = await api.get(`/workflow/${id}`);
             setSelectedRun(data);
+            
+            // DEBUG: Mostra l'input ricevuto da Conductor
+            console.log("🔍 DEBUG - Workflow Execution Details:", data);
+            console.log("🔍 DEBUG - Workflow Input:", data.input);
+            console.log("🔍 DEBUG - Car Task Output:", data.tasks?.find((t: any) => t.referenceTaskName === 'car_ref')?.outputData);
         } catch (err) {
             message.error("Impossibile caricare i dettagli della run");
         }
@@ -162,8 +198,7 @@ const WorkflowWorkbench: React.FC = () => {
                     layout="vertical"
                     form={form}
                     initialValues={{
-                        version: 1,
-                        inputJson: "{\n  \n}",
+                        inputJson: '{\n  "simulate_failure": false\n}',
                         taskToDomain: "{}",
                     }}
                 >
@@ -174,14 +209,24 @@ const WorkflowWorkbench: React.FC = () => {
                     >
                         <Select
                             placeholder="Select workflow"
-                            options={workflows.map((w) => ({ label: w.name, value: w.name }))}
+                            options={workflows.map((w) => ({ 
+                                label: `${w.name} (v${w.latestVersion})`, 
+                                value: w.name 
+                            }))}
                             showSearch
                             allowClear
+                            onChange={(value) => {
+                                setSelectedWorkflow(value);
+                                const workflow = workflows.find(w => w.name === value);
+                                if (workflow) {
+                                    form.setFieldValue("version", workflow.latestVersion);
+                                }
+                            }}
                         />
                     </Form.Item>
 
                     <Form.Item label="Version" name="version">
-                        <Input placeholder="Latest Version" />
+                        <Input placeholder="Latest Version (auto)" />
                     </Form.Item>
 
                     <Form.Item label="Correlation ID" name="correlationId">
@@ -195,7 +240,7 @@ const WorkflowWorkbench: React.FC = () => {
                     </Form.Item>
 
                     <Form.Item label="Input (JSON)" name="inputJson">
-                        <Input.TextArea rows={6} />
+                        <Input.TextArea rows={6} placeholder='{"simulate_failure": true}' />
                     </Form.Item>
 
                     <Form.Item label="Task to Domain (JSON)" name="taskToDomain">
@@ -227,7 +272,7 @@ const WorkflowWorkbench: React.FC = () => {
 
                         <br />
                         <Text strong>Status:</Text>{" "}
-                        <Text type={selectedRun.status === "COMPLETED" ? "success" : "warning"}>
+                        <Text type={selectedRun.status === "COMPLETED" ? "success" : selectedRun.status === "FAILED" ? "danger" : "warning"}>
                             {selectedRun.status}
                         </Text>
                         <br />
@@ -238,6 +283,39 @@ const WorkflowWorkbench: React.FC = () => {
                         <br />
                         <Text strong>End Time:</Text>{" "}
                         {selectedRun.endTime ? new Date(selectedRun.endTime).toLocaleTimeString() : "-"}
+                        <br /><br />
+                        
+                        <Text strong>Workflow Input:</Text>
+                        <pre style={{ 
+                            background: '#f5f5f5', 
+                            padding: 8, 
+                            borderRadius: 4, 
+                            fontSize: 11,
+                            maxHeight: 150,
+                            overflow: 'auto'
+                        }}>
+                            {JSON.stringify(selectedRun.input, null, 2)}
+                        </pre>
+                        
+                        {selectedRun.tasks && (
+                            <>
+                                <Text strong>Car Task Status:</Text>
+                                <pre style={{ 
+                                    background: '#f5f5f5', 
+                                    padding: 8, 
+                                    borderRadius: 4, 
+                                    fontSize: 11,
+                                    maxHeight: 150,
+                                    overflow: 'auto'
+                                }}>
+                                    {JSON.stringify(
+                                        selectedRun.tasks.find((t: any) => t.referenceTaskName === 'car_ref')?.outputData || {},
+                                        null,
+                                        2
+                                    )}
+                                </pre>
+                            </>
+                        )}
                     </>
                 ) : (
                     <Text type="secondary">Nessuna run selezionata</Text>
@@ -248,7 +326,3 @@ const WorkflowWorkbench: React.FC = () => {
 };
 
 export default WorkflowWorkbench;
-function go(arg0: { to: string; }) {
-    throw new Error("Function not implemented.");
-}
-
